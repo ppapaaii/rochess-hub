@@ -1,0 +1,800 @@
+-- RoChess! Stockfish Mod Menu (Delta Mobile & PC Compatible)
+-- Incorporates clean utility patterns from xScript (Services cache, Clipboard, Executor info, WebSocket client, GUI helpers)
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env.RoChessHubCleanup) == "function" then
+    pcall(env.RoChessHubCleanup)
+end
+
+-- Lazy cached Services proxy (improved from xScript.Services)
+local Services = setmetatable({}, {
+    __index = function(cache, name)
+        local svc = game:GetService(name)
+        rawset(cache, name, svc)
+        return svc
+    end,
+})
+
+local LocalPlayer = Services.Players.LocalPlayer
+
+-- Cross-executor utility layer (safe fixes over xScript v1.05)
+local Util = {}
+
+function Util.ExecutorName()
+    local fn = (type(identifyexecutor) == "function" and identifyexecutor)
+        or (type(getexecutorname) == "function" and getexecutorname)
+    if fn then
+        local ok, name = pcall(fn)
+        if ok and type(name) == "string" and #name > 0 then
+            return name
+        end
+    end
+    return "Unknown"
+end
+
+function Util.SetClipboard(text)
+    local fn = (type(setclipboard) == "function" and setclipboard)
+        or (type(toclipboard) == "function" and toclipboard)
+    if fn and type(text) == "string" then
+        local ok = pcall(fn, text)
+        return ok
+    end
+    return false
+end
+
+function Util.FireButton(btn)
+    if not btn or typeof(btn) ~= "Instance" or not btn:IsA("GuiButton") then
+        return false
+    end
+    if type(firesignal) == "function" then
+        pcall(firesignal, btn.Activated)
+        pcall(firesignal, btn.MouseButton1Click)
+        return true
+    elseif type(getconnections) == "function" then
+        for _, sig in ipairs({ btn.Activated, btn.MouseButton1Click, btn.MouseButton1Down }) do
+            for _, conn in pairs(getconnections(sig)) do
+                pcall(conn.Fire, conn)
+            end
+        end
+        return true
+    end
+    return false
+end
+
+function Util.ConnectWebSocket(url)
+    local wsGlobal = (type(WebSocket) == "table" and WebSocket)
+        or (env and type(env.WebSocket) == "table" and env.WebSocket)
+    local connectFn = wsGlobal and (wsGlobal.connect or wsGlobal.Connect)
+    if type(connectFn) ~= "function" then
+        return nil
+    end
+    local ok, ws = pcall(connectFn, url)
+    if ok and ws then
+        return ws
+    end
+    return nil
+end
+
+local DELAY_PRESETS = {
+    { label = "Fast", min = 0.30, max = 0.65 },
+    { label = "Human", min = 0.60, max = 1.30 },
+    { label = "Slow", min = 1.20, max = 2.30 },
+}
+
+local PROVIDERS = { "chess-api (HTTP)", "chess-api (WS)", "stockfish.online" }
+
+local CONFIG = {
+    AutoMove = false,
+    ShowHint = true,
+    AntiAFK = true,
+    ProviderIdx = 1,
+    Depth = 12,
+    DelayPresetIdx = 2,
+    ArrowColor = Color3.fromRGB(0, 235, 130),
+    TintFromColor = Color3.fromRGB(45, 180, 255),
+    TintToColor = Color3.fromRGB(0, 235, 130),
+}
+
+local connections = {}
+local running = true
+local activeWs = nil
+
+local function track(conn)
+    if conn then
+        table.insert(connections, conn)
+    end
+    return conn
+end
+
+local function safeRequire(pathParts)
+    local node = Services.ReplicatedStorage
+    for _, name in ipairs(pathParts) do
+        node = node and node:FindFirstChild(name)
+    end
+    if node and node:IsA("ModuleScript") then
+        local ok, mod = pcall(require, node)
+        if ok then
+            return mod
+        end
+    end
+    return nil
+end
+
+local Engine = safeRequire({ "Chess", "Engine" })
+local App = safeRequire({ "ChessClient", "App" })
+
+local function getBoard()
+    if not App then
+        App = safeRequire({ "ChessClient", "App" })
+    end
+    return App and (App.board or App.Board) or nil
+end
+
+-- Safe HTTP request discovery (guards against nil syn global)
+local httpReq = request or http_request or (type(syn) == "table" and syn.request)
+
+local function requestJson(url, method, payload)
+    if type(httpReq) == "function" then
+        local ok, res = pcall(httpReq, {
+            Url = url,
+            Method = method or "GET",
+            Headers = payload and { ["Content-Type"] = "application/json" } or nil,
+            Body = payload and Services.HttpService:JSONEncode(payload) or nil,
+        })
+        if ok and res and type(res.Body) == "string" then
+            local decOk, data = pcall(Services.HttpService.JSONDecode, Services.HttpService, res.Body)
+            if decOk then
+                return data
+            end
+        end
+    elseif method == nil or method == "GET" then
+        local ok, raw = pcall(game.HttpGet, game, url)
+        if ok and type(raw) == "string" then
+            local decOk, data = pcall(Services.HttpService.JSONDecode, Services.HttpService, raw)
+            if decOk then
+                return data
+            end
+        end
+    end
+    return nil
+end
+
+local function queryChessApiWs(fen, targetDepth)
+    local ws = activeWs
+    if not ws then
+        ws = Util.ConnectWebSocket("wss://chess-api.com/v1")
+        activeWs = ws
+    end
+    if not ws or not ws.OnMessage or type(ws.Send) ~= "function" then
+        activeWs = nil
+        return nil
+    end
+
+    local finalResult = nil
+    local done = false
+    local msgConn
+    msgConn = ws.OnMessage:Connect(function(raw)
+        local ok, data = pcall(Services.HttpService.JSONDecode, Services.HttpService, raw)
+        if not ok or type(data) ~= "table" then
+            return
+        end
+        local uci = data.move or (data.from and data.to and (data.from .. data.to .. (data.promotion or "")))
+        if uci then
+            local curDepth = tonumber(data.depth) or 0
+            finalResult = {
+                uci = uci,
+                san = data.san or uci,
+                eval = data.eval,
+                mate = data.mate,
+            }
+            if data.type == "bestmove" or curDepth >= targetDepth then
+                done = true
+            end
+        end
+    end)
+
+    local sentOk = pcall(function()
+        ws:Send(Services.HttpService:JSONEncode({
+            fen = fen,
+            depth = targetDepth,
+        }))
+    end)
+
+    if not sentOk then
+        pcall(function() msgConn:Disconnect() end)
+        activeWs = nil
+        return nil
+    end
+
+    local startClock = os.clock()
+    while not done and (os.clock() - startClock) < 3.0 do
+        task.wait(0.05)
+    end
+    pcall(function() msgConn:Disconnect() end)
+    return finalResult
+end
+
+local function fetchStockfishBestMove(fen, depth, providerName)
+    local clampedDepth = math.clamp(depth, 1, 18)
+
+    if providerName == "chess-api (WS)" then
+        local wsRes = queryChessApiWs(fen, clampedDepth)
+        if wsRes then
+            return wsRes
+        end
+    end
+
+    if providerName == "chess-api (HTTP)" or providerName == "chess-api (WS)" then
+        local res = requestJson("https://chess-api.com/v1", "POST", {
+            fen = fen,
+            depth = clampedDepth,
+        })
+        if res and (res.move or (res.from and res.to)) then
+            local uci = res.move or (res.from .. res.to .. (res.promotion or ""))
+            return {
+                uci = uci,
+                san = res.san or uci,
+                eval = res.eval,
+                mate = res.mate,
+            }
+        end
+    end
+
+    local fallbackUrl = ("https://stockfish.online/api/s/v2.php?fen=%s&depth=%d"):format(
+        Services.HttpService:UrlEncode(fen),
+        math.clamp(depth, 1, 15)
+    )
+    local res = requestJson(fallbackUrl, "GET")
+    if res and res.success and type(res.bestmove) == "string" then
+        local uci = res.bestmove:match("^bestmove%s+([a-h][1-8][a-h][1-8][qrbn]?)")
+        if uci then
+            return {
+                uci = uci,
+                san = uci,
+                eval = res.evaluation,
+                mate = res.mate,
+            }
+        end
+    end
+    return nil
+end
+
+local function readFENFromObject(obj)
+    if type(obj) ~= "table" then
+        return nil
+    end
+    for _, key in ipairs({ "toFen", "toFEN", "getFen", "getFEN", "fen", "FEN" }) do
+        local prop = obj[key]
+        local ok, val = pcall(function()
+            if type(prop) == "function" then
+                return prop(obj)
+            elseif type(prop) == "string" then
+                return prop
+            end
+            return nil
+        end)
+        if ok and type(val) == "string" and val:match("^%S+%s+[wb]%s+") then
+            return val
+        end
+    end
+    return nil
+end
+
+local function readCurrentFEN()
+    local board = getBoard()
+    local targets = {
+        board,
+        App,
+        board and board.state,
+        board and board.position,
+        App and App.game,
+        App and App.match,
+    }
+    for _, target in ipairs(targets) do
+        local fen = readFENFromObject(target)
+        if fen then
+            return fen
+        end
+    end
+
+    if Engine and board and board.state then
+        for _, fnName in ipairs({ "toFen", "toFEN" }) do
+            if type(Engine[fnName]) == "function" then
+                local ok, fen = pcall(Engine[fnName], board.state)
+                if ok and type(fen) == "string" and fen:match("^%S+%s+[wb]%s+") then
+                    return fen
+                end
+            end
+        end
+    end
+
+    -- // FILL: sesuaikan jika posisi FEN berada di properti lain pada update RoChess terbaru
+    return nil
+end
+
+local function getLocalSide()
+    local board = getBoard()
+    if not board then
+        return nil
+    end
+    for _, key in ipairs({ "playerColor", "myColor", "side", "orientation" }) do
+        local v = board[key] or (App and App[key])
+        if v == "w" or v == "white" or v == "White" then
+            return "w"
+        elseif v == "b" or v == "black" or v == "Black" then
+            return "b"
+        end
+    end
+    if board.flipped == true then
+        return "b"
+    elseif board.flipped == false then
+        return "w"
+    end
+    return nil
+end
+
+local function clearHints()
+    local board = getBoard()
+    if not board then
+        return
+    end
+    pcall(function()
+        if type(board.clearArrows) == "function" then
+            board:clearArrows("hint")
+        elseif type(board.setArrow) == "function" then
+            board:setArrow("hint", nil)
+        end
+        if type(board.clearTints) == "function" then
+            board:clearTints("hint_from")
+            board:clearTints("hint_to")
+        elseif type(board.setTint) == "function" then
+            board:setTint("hint_from", nil)
+            board:setTint("hint_to", nil)
+        end
+    end)
+end
+
+local function showVisualHint(uci)
+    local board = getBoard()
+    if not board or not Engine or type(Engine.algToIndex64) ~= "function" then
+        return
+    end
+    local fromIdx = Engine.algToIndex64(uci:sub(1, 2))
+    local toIdx = Engine.algToIndex64(uci:sub(3, 4))
+    if not fromIdx or not toIdx then
+        return
+    end
+
+    clearHints()
+    pcall(function()
+        if type(board.setArrow) == "function" then
+            board:setArrow("hint", fromIdx, toIdx, CONFIG.ArrowColor, 0.15)
+        end
+        if type(board.setTint) == "function" then
+            board:setTint("hint_from", fromIdx, CONFIG.TintFromColor, 0.35)
+            board:setTint("hint_to", toIdx, CONFIG.TintToColor, 0.35)
+        end
+    end)
+end
+
+local function tryCallMethod(obj, methodName, ...)
+    if obj and type(obj[methodName]) == "function" then
+        return pcall(obj[methodName], obj, ...)
+    end
+    return false
+end
+
+local function playSuggestedMove(uci)
+    local board = getBoard()
+    local promo = uci:sub(5, 5)
+    local promoArg = (promo ~= "" and promo) or nil
+    local fromIdx = Engine and Engine.algToIndex64 and Engine.algToIndex64(uci:sub(1, 2))
+    local toIdx = Engine and Engine.algToIndex64 and Engine.algToIndex64(uci:sub(3, 4))
+
+    if tryCallMethod(App, "playMove", uci) or tryCallMethod(board, "playMove", uci) then
+        return true
+    end
+    if fromIdx and toIdx then
+        if tryCallMethod(board, "makeMove", fromIdx, toIdx, promoArg)
+            or tryCallMethod(board, "tryMove", fromIdx, toIdx, promoArg)
+            or tryCallMethod(App, "makeMove", fromIdx, toIdx, promoArg)
+        then
+            return true
+        end
+    end
+
+    -- // FILL: tambahkan RemoteEvent jika metode playMove client berubah
+    return false
+end
+
+-- Anti-AFK
+track(LocalPlayer.Idled:Connect(function()
+    if CONFIG.AntiAFK then
+        pcall(function()
+            Services.VirtualUser:CaptureController()
+            Services.VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ============================================================================
+-- COMPACT DELTA TOUCH & MOUSE MOD MENU UI (2-Column Mobile Friendly)
+-- ============================================================================
+local function getUiRoot()
+    if type(gethui) == "function" then
+        local ok, root = pcall(gethui)
+        if ok and root then
+            return root
+        end
+    end
+    local okCore = pcall(function() return Services.CoreGui.Name end)
+    if okCore then
+        return Services.CoreGui
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local uiRoot = getUiRoot()
+local existing = uiRoot:FindFirstChild("RoChessDeltaHub")
+if existing then
+    existing:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "RoChessDeltaHub"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = uiRoot
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+
+    track(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end))
+
+    track(handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragInput = input
+        end
+    end))
+
+    track(Services.UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+end
+
+local TogglePill = Instance.new("TextButton")
+TogglePill.Size = UDim2.fromOffset(42, 42)
+TogglePill.Position = UDim2.new(0, 14, 0.18, 0)
+TogglePill.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+TogglePill.Text = "RC"
+TogglePill.Font = Enum.Font.GothamBold
+TogglePill.TextSize = 13
+TogglePill.TextColor3 = Color3.fromRGB(0, 235, 130)
+TogglePill.Parent = ScreenGui
+Instance.new("UICorner", TogglePill).CornerRadius = UDim.new(1, 0)
+local pillStroke = Instance.new("UIStroke", TogglePill)
+pillStroke.Color = Color3.fromRGB(0, 235, 130)
+pillStroke.Thickness = 1.5
+makeDraggable(TogglePill, TogglePill)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(290, 286)
+Main.Position = UDim2.new(0, 66, 0.14, 0)
+Main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 10)
+local mainStroke = Instance.new("UIStroke", Main)
+mainStroke.Color = Color3.fromRGB(55, 62, 78)
+mainStroke.Thickness = 1
+
+local Header = Instance.new("TextButton")
+Header.Size = UDim2.new(1, 0, 0, 32)
+Header.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+Header.BorderSizePixel = 0
+Header.Text = ("  RoChess | Stockfish [%s]"):format(Util.ExecutorName())
+Header.Font = Enum.Font.GothamBold
+Header.TextSize = 12
+Header.TextColor3 = Color3.fromRGB(235, 240, 250)
+Header.TextXAlignment = Enum.TextXAlignment.Left
+Header.AutoButtonColor = false
+Header.Parent = Main
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 10)
+makeDraggable(Header, Main)
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -40)
+Body.Position = UDim2.fromOffset(8, 36)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local List = Instance.new("UIListLayout", Body)
+List.Padding = UDim.new(0, 6)
+
+local StatusBox = Instance.new("TextLabel")
+StatusBox.Size = UDim2.new(1, 0, 0, 64)
+StatusBox.BackgroundColor3 = Color3.fromRGB(14, 16, 21)
+StatusBox.BorderSizePixel = 0
+StatusBox.Font = Enum.Font.Code
+StatusBox.Text = "Move: -\nEval: -\nState: Ready"
+StatusBox.TextColor3 = Color3.fromRGB(175, 235, 195)
+StatusBox.TextSize = 12
+StatusBox.TextWrapped = true
+StatusBox.TextXAlignment = Enum.TextXAlignment.Left
+StatusBox.TextYAlignment = Enum.TextYAlignment.Top
+StatusBox.Parent = Body
+Instance.new("UICorner", StatusBox).CornerRadius = UDim.new(0, 6)
+local pad = Instance.new("UIPadding", StatusBox)
+pad.PaddingLeft, pad.PaddingTop, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 5), UDim.new(0, 8)
+
+local ON_COLOR = Color3.fromRGB(32, 92, 66)
+local OFF_COLOR = Color3.fromRGB(36, 40, 52)
+
+local function styleBtn(btn, label, color)
+    btn.BackgroundColor3 = color or OFF_COLOR
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamMedium
+    btn.Text = label
+    btn.TextColor3 = Color3.fromRGB(235, 240, 250)
+    btn.TextSize = 11
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    return btn
+end
+
+local function createFullBtn(label, color)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 29)
+    btn.Parent = Body
+    return styleBtn(btn, label, color)
+end
+
+local function createRowPair(leftLabel, leftColor, rightLabel, rightColor)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 29)
+    row.BackgroundTransparency = 1
+    row.Parent = Body
+
+    local left = Instance.new("TextButton")
+    left.Size = UDim2.new(0.49, 0, 1, 0)
+    left.Parent = row
+    styleBtn(left, leftLabel, leftColor)
+
+    local right = Instance.new("TextButton")
+    right.Size = UDim2.new(0.49, 0, 1, 0)
+    right.Position = UDim2.new(0.51, 0, 0, 0)
+    right.Parent = row
+    styleBtn(right, rightLabel, rightColor)
+
+    return left, right
+end
+
+local BtnAuto, BtnHint = createRowPair("Auto: OFF", OFF_COLOR, "Hint: ON", ON_COLOR)
+local BtnAntiAFK, BtnCopyFEN = createRowPair("Anti-AFK: ON", ON_COLOR, "Copy FEN", Color3.fromRGB(45, 58, 82))
+local BtnDepth, BtnDelay = createRowPair(
+    "Depth: " .. tostring(CONFIG.Depth),
+    OFF_COLOR,
+    "Delay: " .. DELAY_PRESETS[CONFIG.DelayPresetIdx].label,
+    OFF_COLOR
+)
+local BtnEngine = createFullBtn("Engine: " .. PROVIDERS[CONFIG.ProviderIdx], OFF_COLOR)
+local BtnAnalyze, BtnInspect = createRowPair(
+    "Analyze Now",
+    Color3.fromRGB(48, 78, 130),
+    "Inspect & Copy",
+    Color3.fromRGB(66, 52, 96)
+)
+
+track(TogglePill.MouseButton1Click:Connect(function()
+    Main.Visible = not Main.Visible
+end))
+
+local function setStatus(moveStr, evalStr, stateStr)
+    StatusBox.Text = ("Move: %s\nEval: %s\nState: %s"):format(moveStr, evalStr, stateStr)
+end
+
+local lastFen = nil
+local busy = false
+
+local function analyzePosition(manualTrigger)
+    if not running or busy then
+        return
+    end
+    busy = true
+
+    local fen = readCurrentFEN()
+    if not fen then
+        setStatus("-", "-", "FEN belum terbaca (tap Inspect & Copy)")
+        busy = false
+        return
+    end
+
+    if not manualTrigger and fen == lastFen then
+        busy = false
+        return
+    end
+
+    local turn = fen:match("^%S+%s+([wb])%s+")
+    local mySide = getLocalSide()
+    if not manualTrigger and mySide and turn and turn ~= mySide then
+        lastFen = fen
+        clearHints()
+        setStatus("-", "-", "Menunggu giliran (" .. mySide .. ")")
+        busy = false
+        return
+    end
+
+    local providerName = PROVIDERS[CONFIG.ProviderIdx]
+    setStatus("...", "...", "Stockfish D" .. CONFIG.Depth .. "...")
+    local result = fetchStockfishBestMove(fen, CONFIG.Depth, providerName)
+    if not result then
+        setStatus("-", "-", "Gagal konek API Stockfish")
+        busy = false
+        return
+    end
+
+    lastFen = fen
+    local evalText = result.mate and ("Mate " .. tostring(result.mate)) or tostring(result.eval or "-")
+    local moveText = ("%s (%s)"):format(result.uci, result.san)
+    setStatus(moveText, evalText, "Rekomendasi siap")
+
+    if CONFIG.ShowHint then
+        showVisualHint(result.uci)
+    else
+        clearHints()
+    end
+
+    if CONFIG.AutoMove then
+        local preset = DELAY_PRESETS[CONFIG.DelayPresetIdx]
+        local waitSec = preset.min + math.random() * (preset.max - preset.min)
+        task.wait(waitSec)
+        if running and CONFIG.AutoMove and readCurrentFEN() == fen then
+            local okMove = playSuggestedMove(result.uci)
+            setStatus(moveText, evalText, okMove and "Auto Move terkirim" or "playMove perlu Inspect")
+        end
+    end
+
+    busy = false
+end
+
+track(BtnAuto.MouseButton1Click:Connect(function()
+    CONFIG.AutoMove = not CONFIG.AutoMove
+    BtnAuto.Text = "Auto: " .. (CONFIG.AutoMove and "ON" or "OFF")
+    BtnAuto.BackgroundColor3 = CONFIG.AutoMove and ON_COLOR or OFF_COLOR
+end))
+
+track(BtnHint.MouseButton1Click:Connect(function()
+    CONFIG.ShowHint = not CONFIG.ShowHint
+    BtnHint.Text = "Hint: " .. (CONFIG.ShowHint and "ON" or "OFF")
+    BtnHint.BackgroundColor3 = CONFIG.ShowHint and ON_COLOR or OFF_COLOR
+    if not CONFIG.ShowHint then
+        clearHints()
+    end
+end))
+
+track(BtnAntiAFK.MouseButton1Click:Connect(function()
+    CONFIG.AntiAFK = not CONFIG.AntiAFK
+    BtnAntiAFK.Text = "Anti-AFK: " .. (CONFIG.AntiAFK and "ON" or "OFF")
+    BtnAntiAFK.BackgroundColor3 = CONFIG.AntiAFK and ON_COLOR or OFF_COLOR
+end))
+
+track(BtnCopyFEN.MouseButton1Click:Connect(function()
+    local fen = readCurrentFEN()
+    if not fen then
+        setStatus("-", "-", "FEN tidak ditemukan")
+        return
+    end
+    local copied = Util.SetClipboard(fen)
+    setStatus("-", "-", copied and "FEN disalin ke clipboard" or ("FEN: " .. fen))
+end))
+
+track(BtnDepth.MouseButton1Click:Connect(function()
+    CONFIG.Depth = (CONFIG.Depth >= 18) and 6 or (CONFIG.Depth + 2)
+    BtnDepth.Text = "Depth: " .. tostring(CONFIG.Depth)
+end))
+
+track(BtnDelay.MouseButton1Click:Connect(function()
+    CONFIG.DelayPresetIdx = (CONFIG.DelayPresetIdx % #DELAY_PRESETS) + 1
+    BtnDelay.Text = "Delay: " .. DELAY_PRESETS[CONFIG.DelayPresetIdx].label
+end))
+
+track(BtnEngine.MouseButton1Click:Connect(function()
+    CONFIG.ProviderIdx = (CONFIG.ProviderIdx % #PROVIDERS) + 1
+    BtnEngine.Text = "Engine: " .. PROVIDERS[CONFIG.ProviderIdx]
+end))
+
+track(BtnAnalyze.MouseButton1Click:Connect(function()
+    task.spawn(analyzePosition, true)
+end))
+
+track(BtnInspect.MouseButton1Click:Connect(function()
+    local lines = {
+        "=== [RoChess Inspect] ===",
+        ("Executor: %s | PlaceId: %d | GameId: %d"):format(Util.ExecutorName(), game.PlaceId, game.GameId),
+        ("EngineLoaded: %s | AppLoaded: %s"):format(tostring(Engine ~= nil), tostring(App ~= nil)),
+    }
+    local board = getBoard()
+    local function dumpKeys(prefix, tbl)
+        if type(tbl) ~= "table" then
+            return
+        end
+        local keys = {}
+        for k in pairs(tbl) do
+            table.insert(keys, tostring(k))
+        end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+            table.insert(lines, ("%s.%s (%s)"):format(prefix, k, typeof(tbl[k])))
+        end
+    end
+
+    dumpKeys("Engine", Engine)
+    dumpKeys("App", App)
+    dumpKeys("Board", board)
+    if board and type(board.state) == "table" then
+        dumpKeys("Board.state", board.state)
+    end
+    table.insert(lines, "FEN: " .. tostring(readCurrentFEN()))
+
+    local report = table.concat(lines, "\n")
+    print(report)
+    local copied = Util.SetClipboard(report)
+    setStatus("-", "-", copied and "Inspect disalin ke clipboard!" or "Inspect dicetak ke F9")
+end))
+
+if App and App.onBoardMove and type(App.onBoardMove.Connect) == "function" then
+    track(App.onBoardMove:Connect(function()
+        if running and (CONFIG.AutoMove or CONFIG.ShowHint) then
+            task.defer(analyzePosition, false)
+        end
+    end))
+end
+
+env.RoChessHubCleanup = function()
+    running = false
+    clearHints()
+    if activeWs and type(activeWs.Close) == "function" then
+        pcall(activeWs.Close, activeWs)
+    end
+    activeWs = nil
+    for _, conn in ipairs(connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(connections)
+    if ScreenGui and ScreenGui.Parent then
+        ScreenGui:Destroy()
+    end
+end
+
+task.spawn(function()
+    while running and ScreenGui.Parent do
+        if CONFIG.AutoMove or CONFIG.ShowHint then
+            pcall(analyzePosition, false)
+        end
+        task.wait(0.65)
+    end
+end)

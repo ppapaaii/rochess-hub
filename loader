@@ -1,0 +1,106 @@
+-- RoChess Hub Loader (Delta Compatible, pola terstruktur dari mystrix-hub/loader)
+-- Host repo ini di GitHub dan ganti ppapaaii/rochess-hub pada BASE_URL.
+-- Jalankan di Delta:
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/ppapaaii/rochess-hub/main/loader"))()
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local StarterGui = game:GetService("StarterGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local BASE_URL = "https://raw.githubusercontent.com/ppapaaii/rochess-hub/main/"
+
+local games = {}
+local universes = {}
+
+local ROCHESS_PLACES = {
+    130878180532794, -- RoChess! main place
+}
+
+local ROCHESS_UNIVERSES = {
+    10773907070, -- RoChess! universe (lobby & match sub-places)
+}
+
+for _, placeId in ipairs(ROCHESS_PLACES) do
+    games[placeId] = {
+        name = "RoChess!",
+        file = "rochess",
+        url = BASE_URL .. "rochess",
+    }
+end
+
+for _, universeId in ipairs(ROCHESS_UNIVERSES) do
+    universes[universeId] = {
+        name = "RoChess!",
+        file = "rochess",
+        url = BASE_URL .. "rochess",
+    }
+end
+
+local function notify(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title or "RoChess Hub",
+            Text = text,
+            Duration = duration or 5,
+        })
+    end)
+end
+
+local currentPlaceId = game.PlaceId
+local currentGameId = game.GameId
+local gameData = games[currentPlaceId] or universes[currentGameId]
+
+-- Deteksi fallback modul client RoChess jika teleport ke sub-place baru
+if not gameData then
+    local hasChess = ReplicatedStorage:FindFirstChild("ChessClient")
+        and ReplicatedStorage:FindFirstChild("Chess")
+    if hasChess then
+        gameData = {
+            name = "RoChess! (Auto-Detected)",
+            file = "rochess",
+            url = BASE_URL .. "rochess",
+        }
+    end
+end
+
+if not gameData then
+    notify(
+        "RoChess Hub",
+        ("Game tidak didukung!\nPlaceId: %d | GameId: %d"):format(currentPlaceId, currentGameId),
+        8
+    )
+    return
+end
+
+notify("RoChess Hub", "Loading script: " .. gameData.name .. "...", 3)
+
+local success, err = pcall(function()
+    local scriptContent
+
+    if BASE_URL:find("YOUR_GITHUB_USER", 1, true) then
+        if type(isfile) == "function" and type(readfile) == "function" and isfile(gameData.file) then
+            scriptContent = readfile(gameData.file)
+        else
+            error("Isi BASE_URL dengan username/repo GitHub kamu, atau taruh file '" .. gameData.file .. "' di workspace Delta.")
+        end
+    else
+        scriptContent = game:HttpGet(gameData.url)
+    end
+
+    local compiled, compileErr = loadstring(scriptContent)
+    if not compiled then
+        error("Compile error: " .. tostring(compileErr))
+    end
+
+    compiled()
+end)
+
+if success then
+    notify("RoChess Hub", "Script loaded successfully!", 3)
+else
+    notify("RoChess Hub", "Error loading script:\n" .. tostring(err), 8)
+    warn("[RoChessHub]", err)
+end
