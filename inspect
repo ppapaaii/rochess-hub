@@ -1,0 +1,710 @@
+-- Universal Map Mechanics Inspector (Standard Luau DOM Inspection)
+-- Collects safe, high-signal map structure for RoChess!, Sambung Kata, and other maps.
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local SKIP_GUIS = {
+    TouchGui = true,
+    Chat = true,
+    BubbleChat = true,
+    Freecam = true,
+    RoChessDeltaHub = true,
+    MapInspectorGui = true,
+}
+
+local LABEL_KEYWORDS = {
+    "prompt", "word", "kata", "turn", "status", "timer", "huruf",
+}
+
+local REMOTE_CLASSES = {
+    RemoteEvent = true,
+    UnreliableRemoteEvent = true,
+    RemoteFunction = true,
+    BindableEvent = true,
+    BindableFunction = true,
+    ModuleScript = true,
+}
+
+local function cleanText(str, maxLen)
+    if type(str) ~= "string" then
+        return ""
+    end
+    local s = str:gsub("[\r\n\t]+", " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    local limit = maxLen or 70
+    if #s > limit then
+        s = s:sub(1, limit) .. "..."
+    end
+    return s
+end
+
+local function hasLabelKeyword(name)
+    local lower = string.lower(tostring(name))
+    for _, kw in ipairs(LABEL_KEYWORDS) do
+        if lower:find(kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function relativePath(inst, root)
+    local parts = {}
+    local cur = inst
+    while cur and cur ~= root and cur ~= game do
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+    end
+    return table.concat(parts, ".")
+end
+
+local function formatAttrs(inst)
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" or next(attrs) == nil then
+        return ""
+    end
+    local items = {}
+    local n = 0
+    for k, v in pairs(attrs) do
+        n = n + 1
+        if n > 8 then
+            table.insert(items, "...")
+            break
+        end
+        local valStr = typeof(v) == "string" and ('"' .. cleanText(v, 30) .. '"') or tostring(v)
+        table.insert(items, tostring(k) .. "=" .. valStr)
+    end
+    return " {attrs: " .. table.concat(items, ", ") .. "}"
+end
+
+local function buildSummarySection()
+    local lines = {
+        "=== [MAP SUMMARY] ===",
+        ("PlaceId: %d | GameId: %d"):format(game.PlaceId, game.GameId),
+    }
+
+    local wsItems = {}
+    for _, child in ipairs(Workspace:GetChildren()) do
+        if child:IsA("Folder") or child:IsA("Model") then
+            table.insert(wsItems, ("%s (%s)"):format(child.Name, child.ClassName))
+            if #wsItems >= 35 then
+                table.insert(wsItems, "...(capped at 35)")
+                break
+            end
+        end
+    end
+    table.insert(lines, "Workspace Top: " .. (#wsItems > 0 and table.concat(wsItems, ", ") or "(none)"))
+
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local psItems = {}
+    if ps then
+        for _, child in ipairs(ps:GetDescendants()) do
+            if child:IsA("LocalScript") or child:IsA("ModuleScript") then
+                table.insert(psItems, relativePath(child, ps))
+                if #psItems >= 30 then
+                    table.insert(psItems, "...(capped at 30)")
+                    break
+                end
+            end
+        end
+    end
+    table.insert(lines, "PlayerScripts: " .. (#psItems > 0 and table.concat(psItems, ", ") or "(none)"))
+
+    return table.concat(lines, "\n")
+end
+
+local function buildReplicatedStorageSection()
+    local lines = { "=== [REPLICATED_STORAGE] ===" }
+    local count = 0
+    local cap = 220
+
+    local ok, descendants = pcall(function() return ReplicatedStorage:GetDescendants() end)
+    if not ok or type(descendants) ~= "table" then
+        table.insert(lines, "(failed to read ReplicatedStorage)")
+        return table.concat(lines, "\n"), 0
+    end
+
+    for _, inst in ipairs(descendants) do
+        local isMatch = REMOTE_CLASSES[inst.ClassName] or inst:IsA("ValueBase")
+        if not isMatch then
+            local okAttr, attrs = pcall(function() return inst:GetAttributes() end)
+            if okAttr and type(attrs) == "table" and next(attrs) ~= nil then
+                isMatch = true
+            end
+        end
+
+        if isMatch then
+            count = count + 1
+            if count > cap then
+                table.insert(lines, ("...(capped at %d items)"):format(cap))
+                break
+            end
+            local entry = ("%s [%s]"):format(relativePath(inst, ReplicatedStorage), inst.ClassName)
+            if inst:IsA("ValueBase") then
+                local okVal, val = pcall(function() return inst.Value end)
+                if okVal then
+                    if typeof(val) == "Instance" and val:IsA("Player") then
+                        entry = entry .. " = <Player>"
+                    else
+                        entry = entry .. " = " .. cleanText(tostring(val), 50)
+                    end
+                end
+            end
+            entry = entry .. formatAttrs(inst)
+            table.insert(lines, entry)
+        end
+    end
+
+    return table.concat(lines, "\n"), math.min(count, cap)
+end
+
+local function buildUiAnd3DSection()
+    local lines = { "=== [UI_AND_3D_PROMPTS] ===" }
+    local uiCount = 0
+    local uiCap = 180
+
+    table.insert(lines, "-- PlayerGui --")
+    for _, gui in ipairs(PlayerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and not SKIP_GUIS[gui.Name] and gui.Enabled then
+            local okDesc, desc = pcall(function() return gui:GetDescendants() end)
+            if okDesc and type(desc) == "table" then
+                for _, inst in ipairs(desc) do
+                    if uiCount >= uiCap then
+                        break
+                    end
+                    local line = nil
+                    if inst:IsA("TextBox") then
+                        line = ("%s [TextBox] vis=%s act=%s text=\"%s\" ph=\"%s\""):format(
+                            relativePath(inst, PlayerGui),
+                            tostring(inst.Visible),
+                            tostring(inst.Active),
+                            cleanText(inst.Text, 70),
+                            cleanText(inst.PlaceholderText, 40)
+                        )
+                    elseif inst:IsA("TextButton") then
+                        line = ("%s [TextButton] vis=%s text=\"%s\""):format(
+                            relativePath(inst, PlayerGui),
+                            tostring(inst.Visible),
+                            cleanText(inst.Text, 50)
+                        )
+                    elseif inst:IsA("ImageButton") then
+                        line = ("%s [ImageButton] vis=%s"):format(
+                            relativePath(inst, PlayerGui),
+                            tostring(inst.Visible)
+                        )
+                    elseif inst:IsA("TextLabel") then
+                        local txt = cleanText(inst.Text, 70)
+                        if txt ~= "" or hasLabelKeyword(inst.Name) then
+                            line = ("%s [TextLabel] vis=%s text=\"%s\""):format(
+                                relativePath(inst, PlayerGui),
+                                tostring(inst.Visible),
+                                txt
+                            )
+                        end
+                    end
+
+                    if line then
+                        uiCount = uiCount + 1
+                        table.insert(lines, line)
+                    end
+                end
+            end
+        end
+        if uiCount >= uiCap then
+            table.insert(lines, ("...(PlayerGui capped at %d items)"):format(uiCap))
+            break
+        end
+    end
+
+    table.insert(lines, "-- Workspace 3D UI & Triggers --")
+    local wsCount = 0
+    local wsCap = 120
+    local okWs, wsDesc = pcall(function() return Workspace:GetDescendants() end)
+    if okWs and type(wsDesc) == "table" then
+        for _, inst in ipairs(wsDesc) do
+            if wsCount >= wsCap then
+                table.insert(lines, ("...(Workspace capped at %d items)"):format(wsCap))
+                break
+            end
+            if inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+                local texts = {}
+                for _, sub in ipairs(inst:GetDescendants()) do
+                    if sub:IsA("TextLabel") or sub:IsA("TextBox") or sub:IsA("TextButton") then
+                        local t = cleanText(sub.Text, 45)
+                        if t ~= "" then
+                            table.insert(texts, ("%s(%s)=\"%s\""):format(sub.Name, sub.ClassName, t))
+                        end
+                    end
+                    if #texts >= 6 then
+                        table.insert(texts, "...")
+                        break
+                    end
+                end
+                local parentPath = inst.Parent and relativePath(inst.Parent, Workspace) or "(nil)"
+                wsCount = wsCount + 1
+                table.insert(lines, ("%s [%s] parent=%s texts=[%s]"):format(
+                    relativePath(inst, Workspace),
+                    inst.ClassName,
+                    parentPath,
+                    table.concat(texts, "; ")
+                ))
+            elseif inst:IsA("ProximityPrompt") then
+                wsCount = wsCount + 1
+                table.insert(lines, ("%s [ProximityPrompt] action=\"%s\" object=\"%s\""):format(
+                    relativePath(inst, Workspace),
+                    cleanText(inst.ActionText, 40),
+                    cleanText(inst.ObjectText, 40)
+                ))
+            elseif inst:IsA("ClickDetector") then
+                wsCount = wsCount + 1
+                table.insert(lines, ("%s [ClickDetector]"):format(relativePath(inst, Workspace)))
+            elseif inst:IsA("ValueBase") then
+                local okVal, val = pcall(function() return inst.Value end)
+                local valStr = "?"
+                if okVal then
+                    if typeof(val) == "Instance" and val:IsA("Player") then
+                        valStr = "<Player>"
+                    else
+                        valStr = cleanText(tostring(val), 45)
+                    end
+                end
+                wsCount = wsCount + 1
+                table.insert(lines, ("%s [%s] = %s"):format(
+                    relativePath(inst, Workspace),
+                    inst.ClassName,
+                    valStr
+                ))
+            end
+        end
+    end
+
+    return table.concat(lines, "\n"), uiCount + wsCount
+end
+
+local function formatSafeScalar(val)
+    local t = typeof(val)
+    if t == "Instance" then
+        if val:IsA("Player") then
+            return "<Player>"
+        end
+        return "<Instance:" .. val.ClassName .. ">"
+    elseif t == "string" then
+        return '"' .. cleanText(val, 80) .. '"'
+    elseif t == "number" or t == "boolean" then
+        return tostring(val)
+    end
+    return nil
+end
+
+local function buildModuleStateSection()
+    local lines = { "=== [MODULE_STATE] ===" }
+    local chessClient = ReplicatedStorage:FindFirstChild("ChessClient")
+    local chessFolder = ReplicatedStorage:FindFirstChild("Chess")
+
+    if not (chessClient and chessFolder) then
+        table.insert(lines, "Non-RoChess map: ModuleScript paths listed in [REPLICATED_STORAGE] (not required automatically to avoid side effects).")
+        return table.concat(lines, "\n")
+    end
+
+    local engMod = chessFolder:FindFirstChild("Engine")
+    local appMod = chessClient:FindFirstChild("App")
+    local okEng, Engine = false, nil
+    local okApp, App = false, nil
+
+    if engMod and engMod:IsA("ModuleScript") then
+        okEng, Engine = pcall(require, engMod)
+    end
+    if appMod and appMod:IsA("ModuleScript") then
+        okApp, App = pcall(require, appMod)
+    end
+
+    table.insert(lines, ("RoChess Detected | EngineLoaded=%s | AppLoaded=%s"):format(tostring(okEng), tostring(okApp)))
+
+    if okEng and type(Engine) == "table" then
+        local consts = {}
+        for _, k in ipairs({ "WHITE", "BLACK", "EMPTY", "PAWN", "KNIGHT", "BISHOP", "ROOK", "QUEEN", "KING", "START_FEN" }) do
+            if Engine[k] ~= nil then
+                table.insert(consts, k .. "=" .. tostring(Engine[k]))
+            end
+        end
+        table.insert(lines, "Engine Constants: " .. table.concat(consts, ", "))
+
+        if type(Engine.PIECE_CHARS) == "table" then
+            local pc = {}
+            for k, v in pairs(Engine.PIECE_CHARS) do
+                table.insert(pc, tostring(k) .. "=" .. tostring(v))
+            end
+            table.sort(pc)
+            table.insert(lines, "Engine.PIECE_CHARS: " .. table.concat(pc, ", "))
+        end
+    end
+
+    if okApp and type(App) == "table" then
+        table.insert(lines, "-- App.session (depth<=3, max 40/table) --")
+        local visited = {}
+        if okEng and type(Engine) == "table" then
+            visited[Engine] = true
+        end
+
+        local function dumpSession(tbl, prefix, depth)
+            if type(tbl) ~= "table" or visited[tbl] or depth > 3 then
+                return
+            end
+            visited[tbl] = true
+
+            if type(tbl.getFen) == "function" then
+                local fOk, fVal = pcall(tbl.getFen, tbl)
+                table.insert(lines, ("%s [has getFen] -> ok=%s fen=%s"):format(
+                    prefix, tostring(fOk), cleanText(tostring(fVal), 95)
+                ))
+            end
+
+            local keys = {}
+            for k in pairs(tbl) do
+                table.insert(keys, k)
+            end
+            table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+
+            local shown = 0
+            for _, k in ipairs(keys) do
+                shown = shown + 1
+                if shown > 40 then
+                    table.insert(lines, prefix .. " ...(capped at 40 keys)")
+                    break
+                end
+                local v = tbl[k]
+                local fullKey = prefix .. "." .. tostring(k)
+                local scalar = formatSafeScalar(v)
+                if scalar then
+                    table.insert(lines, ("%s (%s) = %s"):format(fullKey, typeof(v), scalar))
+                elseif type(v) == "table" then
+                    if type(v.getFen) == "function" then
+                        local fOk, fVal = pcall(v.getFen, v)
+                        table.insert(lines, ("%s (table, has getFen) -> ok=%s fen=%s"):format(
+                            fullKey, tostring(fOk), cleanText(tostring(fVal), 95)
+                        ))
+                    else
+                        table.insert(lines, ("%s (table)"):format(fullKey))
+                        dumpSession(v, fullKey, depth + 1)
+                    end
+                else
+                    table.insert(lines, ("%s (%s)"):format(fullKey, typeof(v)))
+                end
+            end
+        end
+
+        if type(App.session) == "table" then
+            dumpSession(App.session, "App.session", 1)
+        else
+            table.insert(lines, "App.session = " .. tostring(typeof(App.session)))
+        end
+
+        local board = App.board or App.Board
+        if type(board) == "table" then
+            local bScalars = {}
+            for _, k in ipairs({ "turn", "movable", "interactive", "flipped", "sqPx" }) do
+                table.insert(bScalars, k .. "=" .. tostring(board[k]))
+            end
+            table.insert(lines, "App.board Scalars: " .. table.concat(bScalars, ", "))
+
+            local function sampleArray(arr, fromIdx, toIdx)
+                if type(arr) ~= "table" then
+                    return "(nil)"
+                end
+                local items = {}
+                for i = fromIdx, toIdx do
+                    local val = arr[i]
+                    local s = formatSafeScalar(val)
+                    table.insert(items, tostring(i) .. ":" .. (s or typeof(val)))
+                end
+                return table.concat(items, ", ")
+            end
+
+            table.insert(lines, "Board.realPosition[1..16]: " .. sampleArray(board.realPosition, 1, 16))
+            table.insert(lines, "Board.realPosition[49..64]: " .. sampleArray(board.realPosition, 49, 64))
+            table.insert(lines, "Board.position[1..16]: " .. sampleArray(board.position, 1, 16))
+        end
+
+        if type(debug) == "table" and type(debug.info) == "function" then
+            local fnList = {
+                { "Board.onMove", type(board) == "table" and board.onMove or nil },
+                { "App.onBoardMove", App.onBoardMove },
+                { "App.playMove", App.playMove },
+                { "App.commitMove", App.commitMove },
+                { "App.submitMove", App.submitMove },
+                { "App.makeMove", App.makeMove },
+            }
+            for _, pair in ipairs(fnList) do
+                local label, fn = pair[1], pair[2]
+                if type(fn) == "function" then
+                    local okInfo, name, nparams, isVar = pcall(debug.info, fn, "na")
+                    if okInfo then
+                        table.insert(lines, ("%s debug.info: name=%s params=%s vararg=%s"):format(
+                            label, tostring(name), tostring(nparams), tostring(isVar)
+                        ))
+                    end
+                else
+                    table.insert(lines, ("%s: (%s)"):format(label, typeof(fn)))
+                end
+            end
+        end
+    end
+
+    return table.concat(lines, "\n")
+end
+
+-- ============================================================================
+-- STATE & CLIPBOARD / FILE HELPERS
+-- ============================================================================
+local lastReport = {
+    full = "",
+    remotes = "",
+    ui = "",
+    modules = "",
+    filename = ("map_inspect_%d.txt"):format(game.PlaceId),
+    saved = false,
+}
+
+local function copyText(str)
+    if type(setclipboard) == "function" and type(str) == "string" and #str > 0 then
+        local ok = pcall(setclipboard, str)
+        return ok
+    end
+    return false
+end
+
+-- ============================================================================
+-- COMPACT UI (Mouse & Touch Draggable, Explicit LayoutOrder)
+-- ============================================================================
+local existingGui = nil
+pcall(function() existingGui = CoreGui:FindFirstChild("MapInspectorGui") end)
+if existingGui then existingGui:Destroy() end
+local existingPg = PlayerGui:FindFirstChild("MapInspectorGui")
+if existingPg then existingPg:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "MapInspectorGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+
+local parentOk = pcall(function() ScreenGui.Parent = CoreGui end)
+if not parentOk then
+    ScreenGui.Parent = PlayerGui
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            dragInput = input
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+local TogglePill = Instance.new("TextButton")
+TogglePill.Size = UDim2.fromOffset(42, 42)
+TogglePill.Position = UDim2.new(0, 14, 0.30, 0)
+TogglePill.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+TogglePill.Text = "IN"
+TogglePill.Font = Enum.Font.GothamBold
+TogglePill.TextSize = 13
+TogglePill.TextColor3 = Color3.fromRGB(115, 195, 255)
+TogglePill.Parent = ScreenGui
+Instance.new("UICorner", TogglePill).CornerRadius = UDim.new(1, 0)
+local pillStroke = Instance.new("UIStroke", TogglePill)
+pillStroke.Color = Color3.fromRGB(115, 195, 255)
+pillStroke.Thickness = 1.5
+makeDraggable(TogglePill, TogglePill)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(290, 260)
+Main.Position = UDim2.new(0, 66, 0.22, 0)
+Main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 10)
+local mainStroke = Instance.new("UIStroke", Main)
+mainStroke.Color = Color3.fromRGB(55, 62, 78)
+mainStroke.Thickness = 1
+
+local Header = Instance.new("TextButton")
+Header.Size = UDim2.new(1, 0, 0, 32)
+Header.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+Header.BorderSizePixel = 0
+Header.Text = "  Map Inspector"
+Header.Font = Enum.Font.GothamBold
+Header.TextSize = 12
+Header.TextColor3 = Color3.fromRGB(235, 240, 250)
+Header.TextXAlignment = Enum.TextXAlignment.Left
+Header.AutoButtonColor = false
+Header.Parent = Main
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 10)
+makeDraggable(Header, Main)
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -40)
+Body.Position = UDim2.fromOffset(8, 36)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local List = Instance.new("UIListLayout", Body)
+List.Padding = UDim.new(0, 6)
+List.SortOrder = Enum.SortOrder.LayoutOrder
+
+local StatusBox = Instance.new("TextLabel")
+StatusBox.LayoutOrder = 1
+StatusBox.Size = UDim2.new(1, 0, 0, 96)
+StatusBox.BackgroundColor3 = Color3.fromRGB(14, 16, 21)
+StatusBox.BorderSizePixel = 0
+StatusBox.Font = Enum.Font.Code
+StatusBox.Text = "Status: Memindai map..."
+StatusBox.TextColor3 = Color3.fromRGB(175, 220, 255)
+StatusBox.TextSize = 11
+StatusBox.TextWrapped = true
+StatusBox.TextXAlignment = Enum.TextXAlignment.Left
+StatusBox.TextYAlignment = Enum.TextYAlignment.Top
+StatusBox.Parent = Body
+Instance.new("UICorner", StatusBox).CornerRadius = UDim.new(0, 6)
+local pad = Instance.new("UIPadding", StatusBox)
+pad.PaddingLeft, pad.PaddingTop, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 6), UDim.new(0, 8)
+
+local function styleBtn(btn, label, color)
+    btn.BackgroundColor3 = color
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamMedium
+    btn.Text = label
+    btn.TextColor3 = Color3.fromRGB(235, 240, 250)
+    btn.TextSize = 11
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    return btn
+end
+
+local function createRowPair(order, leftLabel, leftColor, rightLabel, rightColor)
+    local row = Instance.new("Frame")
+    row.LayoutOrder = order
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundTransparency = 1
+    row.Parent = Body
+
+    local left = Instance.new("TextButton")
+    left.Size = UDim2.new(0.49, 0, 1, 0)
+    left.Parent = row
+    styleBtn(left, leftLabel, leftColor)
+
+    local right = Instance.new("TextButton")
+    right.Size = UDim2.new(0.49, 0, 1, 0)
+    right.Position = UDim2.new(0.51, 0, 0, 0)
+    right.Parent = row
+    styleBtn(right, rightLabel, rightColor)
+
+    return left, right
+end
+
+local BtnRefresh, BtnCopyFull = createRowPair(2, "Refresh & Save .txt", Color3.fromRGB(36, 94, 72), "Copy Full Report", Color3.fromRGB(48, 78, 130))
+local BtnCopyUI, BtnCopyRemotes = createRowPair(3, "Copy UI & 3D Text", Color3.fromRGB(45, 58, 82), "Copy Remotes", Color3.fromRGB(45, 58, 82))
+local BtnCopyMod, BtnClose = createRowPair(4, "Copy Module State", Color3.fromRGB(66, 52, 96), "Close Inspector", Color3.fromRGB(110, 44, 52))
+
+local function buildAndSaveReport()
+    StatusBox.Text = "Status: Memindai map..."
+
+    local summary = buildSummarySection()
+    local remotes, remoteCount = buildReplicatedStorageSection()
+    local ui3d, uiCount = buildUiAnd3DSection()
+    local modState = buildModuleStateSection()
+
+    local full = table.concat({ summary, remotes, ui3d, modState }, "\n\n")
+    lastReport.full = full
+    lastReport.remotes = summary .. "\n\n" .. remotes
+    lastReport.ui = summary .. "\n\n" .. ui3d
+    lastReport.modules = summary .. "\n\n" .. modState
+    lastReport.filename = ("map_inspect_%d.txt"):format(game.PlaceId)
+
+    local saved = false
+    if type(writefile) == "function" then
+        saved = pcall(writefile, lastReport.filename, full)
+    end
+    lastReport.saved = saved
+
+    StatusBox.Text = ("PlaceId: %d | GameId: %d\nRemotes/Mods: %d | UI/3D: %d\nSize: %d bytes\nFile: %s"):format(
+        game.PlaceId,
+        game.GameId,
+        remoteCount,
+        uiCount,
+        #full,
+        saved and lastReport.filename or "(writefile tidak tersedia)"
+    )
+end
+
+TogglePill.MouseButton1Click:Connect(function()
+    Main.Visible = not Main.Visible
+end)
+
+BtnRefresh.MouseButton1Click:Connect(function()
+    task.spawn(buildAndSaveReport)
+end)
+
+BtnCopyFull.MouseButton1Click:Connect(function()
+    local ok = copyText(lastReport.full)
+    StatusBox.Text = (ok and "Full report disalin!\n" or "Clipboard gagal.\n") .. ("Size: %d bytes\nFile: %s"):format(
+        #lastReport.full, lastReport.saved and lastReport.filename or "-"
+    )
+end)
+
+BtnCopyUI.MouseButton1Click:Connect(function()
+    local ok = copyText(lastReport.ui)
+    StatusBox.Text = (ok and "UI & 3D Text disalin!\n" or "Clipboard gagal.\n") .. ("Size: %d bytes"):format(#lastReport.ui)
+end)
+
+BtnCopyRemotes.MouseButton1Click:Connect(function()
+    local ok = copyText(lastReport.remotes)
+    StatusBox.Text = (ok and "Remotes disalin!\n" or "Clipboard gagal.\n") .. ("Size: %d bytes"):format(#lastReport.remotes)
+end)
+
+BtnCopyMod.MouseButton1Click:Connect(function()
+    local ok = copyText(lastReport.modules)
+    StatusBox.Text = (ok and "Module State disalin!\n" or "Clipboard gagal.\n") .. ("Size: %d bytes"):format(#lastReport.modules)
+end)
+
+BtnClose.MouseButton1Click:Connect(function()
+    ScreenGui:Destroy()
+end)
+
+task.defer(buildAndSaveReport)
