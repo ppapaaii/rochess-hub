@@ -1,7 +1,7 @@
 -- RoChess Hub Loader (Delta Compatible, pola terstruktur dari mystrix-hub/loader)
 -- Host repo ini di GitHub dan ganti ppapaaii/rochess-hub pada BASE_URL.
 -- Jalankan di Delta:
---   loadstring(game:HttpGet("https://raw.githubusercontent.com/ppapaaii/rochess-hub/main/loader"))()
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/ppapaaii/rochess-hub/refs/heads/main/loader"))()
 
 if not game:IsLoaded() then
     game.Loaded:Wait()
@@ -10,7 +10,8 @@ end
 local StarterGui = game:GetService("StarterGui")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local BASE_URL = "https://raw.githubusercontent.com/ppapaaii/rochess-hub/main/"
+local BASE_URL = "https://raw.githubusercontent.com/ppapaaii/rochess-hub/refs/heads/main/"
+local CACHE_VER = "?v=12"
 
 local games = {}
 local universes = {}
@@ -27,7 +28,7 @@ for _, placeId in ipairs(ROCHESS_PLACES) do
     games[placeId] = {
         name = "RoChess!",
         file = "rochess",
-        url = BASE_URL .. "rochess",
+        url = BASE_URL .. "rochess" .. CACHE_VER,
     }
 end
 
@@ -35,7 +36,7 @@ for _, universeId in ipairs(ROCHESS_UNIVERSES) do
     universes[universeId] = {
         name = "RoChess!",
         file = "rochess",
-        url = BASE_URL .. "rochess",
+        url = BASE_URL .. "rochess" .. CACHE_VER,
     }
 end
 
@@ -61,7 +62,7 @@ if not gameData then
         gameData = {
             name = "RoChess! (Auto-Detected)",
             file = "rochess",
-            url = BASE_URL .. "rochess",
+            url = BASE_URL .. "rochess" .. CACHE_VER,
         }
     end
 end

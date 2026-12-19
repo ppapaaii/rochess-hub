@@ -263,76 +263,256 @@ local function fetchStockfishBestMove(fen, depth, providerName)
     return nil
 end
 
-local function readFENFromObject(obj)
-    if type(obj) ~= "table" then
+local PIECE_TO_CHAR = {}
+local EMPTY_CODE = Engine and Engine.EMPTY or 0
+
+pcall(function()
+    if not Engine then
+        return
+    end
+    if type(Engine.PIECE_CHARS) == "table" then
+        for k, v in pairs(Engine.PIECE_CHARS) do
+            if type(v) == "string" and #v == 1 and v:match("^[PNBRQKpnbrqk]$") then
+                PIECE_TO_CHAR[k] = v
+            elseif type(k) == "string" and #k == 1 and k:match("^[PNBRQKpnbrqk]$") then
+                PIECE_TO_CHAR[v] = k
+            end
+        end
+    end
+    if type(Engine.new) == "function" and type(Engine.algToIndex64) == "function" then
+        local probe = Engine.new()
+        if type(probe.loadFen) == "function" and type(Engine.START_FEN) == "string" then
+            pcall(probe.loadFen, probe, Engine.START_FEN)
+        end
+        if type(probe.boardArray) == "function" then
+            local arr = probe:boardArray()
+            if type(arr) == "table" then
+                local startMap = {
+                    a1 = "R", b1 = "N", c1 = "B", d1 = "Q", e1 = "K", a2 = "P",
+                    a8 = "r", b8 = "n", c8 = "b", d8 = "q", e8 = "k", a7 = "p",
+                }
+                for sq, ch in pairs(startMap) do
+                    local idx = Engine.algToIndex64(sq)
+                    if idx and arr[idx] ~= nil then
+                        PIECE_TO_CHAR[arr[idx]] = ch
+                    end
+                end
+                local e4Idx = Engine.algToIndex64("e4")
+                if e4Idx and arr[e4Idx] ~= nil then
+                    EMPTY_CODE = arr[e4Idx]
+                end
+            end
+        end
+    end
+end)
+
+local function isValidFen(val)
+    return type(val) == "string" and val:match("^%S+%s+[wb]%s+") ~= nil
+end
+
+local function decodePieceChar(val)
+    if val == nil or val == EMPTY_CODE then
         return nil
     end
-    for _, key in ipairs({ "toFen", "toFEN", "getFen", "getFEN", "fen", "FEN" }) do
-        local prop = obj[key]
-        local ok, val = pcall(function()
-            if type(prop) == "function" then
-                return prop(obj)
-            elseif type(prop) == "string" then
-                return prop
-            end
-            return nil
-        end)
-        if ok and type(val) == "string" and val:match("^%S+%s+[wb]%s+") then
+    local mapped = PIECE_TO_CHAR[val]
+    if mapped then
+        return mapped
+    end
+    if type(val) == "string" then
+        if #val == 1 and val:match("^[PNBRQKpnbrqk]$") then
             return val
+        elseif #val == 2 then
+            local c, p = val:sub(1, 1):lower(), val:sub(2, 2):lower()
+            if (c == "w" or c == "b") and p:match("^[pnbrqk]$") then
+                return c == "w" and p:upper() or p
+            end
         end
+    elseif type(val) == "table" and Engine then
+        local pType = val.type or val.piece or val.kind
+        local pCol = val.color or val.side
+        local letterMap = {
+            [Engine.PAWN or -1] = "p",
+            [Engine.KNIGHT or -2] = "n",
+            [Engine.BISHOP or -3] = "b",
+            [Engine.ROOK or -4] = "r",
+            [Engine.QUEEN or -5] = "q",
+            [Engine.KING or -6] = "k",
+        }
+        local ch = letterMap[pType] or (type(pType) == "string" and pType:sub(1, 1):lower())
+        if ch and ch:match("^[pnbrqk]$") then
+            local isWhite = (pCol == Engine.WHITE or pCol == "w" or pCol == "white" or pCol == "White")
+            return isWhite and ch:upper() or ch
+        end
+    end
+    return nil
+end
+
+local function scoreEngineAgainstBoard(eng, boardPos)
+    if type(boardPos) ~= "table" or type(eng.boardArray) ~= "function" then
+        return 0
+    end
+    local ok, arr = pcall(eng.boardArray, eng)
+    if not ok or type(arr) ~= "table" then
+        return 0
+    end
+    local matches = 0
+    for i = 1, 64 do
+        if arr[i] == boardPos[i] then
+            matches = matches + 1
+        end
+    end
+    return matches
+end
+
+local function getBoardPosArray(board)
+    if not board then
+        return nil
+    end
+    if type(board.realPosition) == "table" and next(board.realPosition) ~= nil then
+        return board.realPosition
+    end
+    if type(board.position) == "table" and next(board.position) ~= nil then
+        return board.position
     end
     return nil
 end
 
 local function readCurrentFEN()
     local board = getBoard()
-    local targets = {
-        board,
-        App,
-        board and board.state,
-        board and board.position,
-        App and App.game,
-        App and App.match,
-    }
-    for _, target in ipairs(targets) do
-        local fen = readFENFromObject(target)
-        if fen then
-            return fen
-        end
-    end
+    local boardPos = getBoardPosArray(board)
 
-    if Engine and board and board.state then
-        for _, fnName in ipairs({ "toFen", "toFEN" }) do
-            if type(Engine[fnName]) == "function" then
-                local ok, fen = pcall(Engine[fnName], board.state)
-                if ok and type(fen) == "string" and fen:match("^%S+%s+[wb]%s+") then
-                    return fen
+    -- Layer 1: cari instance Engine aktif di container App
+    local visited = {}
+    if Engine then
+        visited[Engine] = true
+    end
+    local bestFen, bestEng, bestScore, bestPrio = nil, nil, -1, -1
+
+    local function scanTable(tbl, depth, prio)
+        if type(tbl) ~= "table" or visited[tbl] or depth > 3 then
+            return
+        end
+        visited[tbl] = true
+
+        if type(tbl.getFen) == "function" then
+            local ok, fen = pcall(tbl.getFen, tbl)
+            if ok and isValidFen(fen) then
+                local sc = scoreEngineAgainstBoard(tbl, boardPos)
+                if sc > bestScore or (sc == bestScore and prio > bestPrio) then
+                    bestFen, bestEng, bestScore, bestPrio = fen, tbl, sc, prio
                 end
+            end
+            return
+        end
+
+        for _, v in pairs(tbl) do
+            if type(v) == "table" then
+                scanTable(v, depth + 1, prio)
             end
         end
     end
 
-    -- // FILL: sesuaikan jika posisi FEN berada di properti lain pada update RoChess terbaru
-    return nil
+    if App then
+        scanTable(App.session, 1, 10)
+        scanTable(App.Puzzle, 1, 6)
+        scanTable(App.Levels, 1, 5)
+        scanTable(App.Tournament, 1, 5)
+        scanTable(App.Analysis, 1, 4)
+        scanTable(App.Tutorial, 1, 3)
+        scanTable(App.Review, 1, 2)
+    end
+    scanTable(board, 1, 1)
+
+    if bestFen and (bestScore >= 60 or not boardPos) then
+        return bestFen, bestEng
+    end
+
+    -- Layer 2: cek string FEN langsung di App.session
+    if App and type(App.session) == "table" then
+        for _, v in pairs(App.session) do
+            if isValidFen(v) then
+                return v, bestEng
+            end
+        end
+    end
+
+    if bestFen and bestPrio >= 10 then
+        return bestFen, bestEng
+    end
+
+    -- Layer 3: rekonstruksi FEN langsung dari 64-square array Board.realPosition / Board.position
+    if boardPos and Engine and type(Engine.algToIndex64) == "function" then
+        local rows = {}
+        local sqChars = {}
+        local totalPieces = 0
+
+        for rank = 8, 1, -1 do
+            local emptyRun = 0
+            local rowParts = {}
+            for file = 1, 8 do
+                local alg = string.char(96 + file) .. tostring(rank)
+                local idx = Engine.algToIndex64(alg)
+                local ch = idx and decodePieceChar(boardPos[idx]) or nil
+                sqChars[alg] = ch
+                if ch then
+                    totalPieces = totalPieces + 1
+                    if emptyRun > 0 then
+                        table.insert(rowParts, tostring(emptyRun))
+                        emptyRun = 0
+                    end
+                    table.insert(rowParts, ch)
+                else
+                    emptyRun = emptyRun + 1
+                end
+            end
+            if emptyRun > 0 then
+                table.insert(rowParts, tostring(emptyRun))
+            end
+            table.insert(rows, table.concat(rowParts))
+        end
+
+        if totalPieces >= 2 then
+            local side = (board and Engine and board.turn == Engine.BLACK) and "b" or "w"
+            local castle = ""
+            if sqChars.e1 == "K" and sqChars.h1 == "R" then castle = castle .. "K" end
+            if sqChars.e1 == "K" and sqChars.a1 == "R" then castle = castle .. "Q" end
+            if sqChars.e8 == "k" and sqChars.h8 == "r" then castle = castle .. "k" end
+            if sqChars.e8 == "k" and sqChars.a8 == "r" then castle = castle .. "q" end
+            if castle == "" then castle = "-" end
+
+            return table.concat(rows, "/") .. " " .. side .. " " .. castle .. " - 0 1", bestEng
+        end
+    end
+
+    return bestFen, bestEng
+end
+
+local function isInteractive()
+    local board = getBoard()
+    return board ~= nil and board.interactive == true
 end
 
 local function getLocalSide()
     local board = getBoard()
-    if not board then
-        return nil
-    end
-    for _, key in ipairs({ "playerColor", "myColor", "side", "orientation" }) do
-        local v = board[key] or (App and App[key])
-        if v == "w" or v == "white" or v == "White" then
+    if board and Engine then
+        if board.movable == Engine.WHITE then
             return "w"
-        elseif v == "b" or v == "black" or v == "Black" then
+        elseif board.movable == Engine.BLACK then
             return "b"
         end
     end
-    if board.flipped == true then
-        return "b"
-    elseif board.flipped == false then
-        return "w"
+    if App and type(App.bottomColor) == "function" then
+        local ok, c = pcall(App.bottomColor, App)
+        if ok then
+            if (Engine and c == Engine.WHITE) or c == "w" or c == "white" or c == "White" then
+                return "w"
+            elseif (Engine and c == Engine.BLACK) or c == "b" or c == "black" or c == "Black" then
+                return "b"
+            end
+        end
+    end
+    if board then
+        return board.flipped == true and "b" or "w"
     end
     return nil
 end
@@ -343,17 +523,17 @@ local function clearHints()
         return
     end
     pcall(function()
-        if type(board.clearArrows) == "function" then
-            board:clearArrows("hint")
-        elseif type(board.setArrow) == "function" then
+        if type(board.setArrow) == "function" then
             board:setArrow("hint", nil)
         end
-        if type(board.clearTints) == "function" then
-            board:clearTints("hint_from")
-            board:clearTints("hint_to")
-        elseif type(board.setTint) == "function" then
-            board:setTint("hint_from", nil)
-            board:setTint("hint_to", nil)
+    end)
+    pcall(function()
+        if type(board.arrows) == "table" and board.arrows["hint"] ~= nil then
+            local arrowObj = board.arrows["hint"]
+            if typeof(arrowObj) == "Instance" then
+                arrowObj:Destroy()
+            end
+            board.arrows["hint"] = nil
         end
     end)
 end
@@ -374,40 +554,100 @@ local function showVisualHint(uci)
         if type(board.setArrow) == "function" then
             board:setArrow("hint", fromIdx, toIdx, CONFIG.ArrowColor, 0.15)
         end
-        if type(board.setTint) == "function" then
-            board:setTint("hint_from", fromIdx, CONFIG.TintFromColor, 0.35)
-            board:setTint("hint_to", toIdx, CONFIG.TintToColor, 0.35)
-        end
     end)
 end
 
-local function tryCallMethod(obj, methodName, ...)
-    if obj and type(obj[methodName]) == "function" then
-        return pcall(obj[methodName], obj, ...)
-    end
-    return false
-end
-
-local function playSuggestedMove(uci)
+local function playSuggestedMove(uci, beforeFen, liveEng)
     local board = getBoard()
-    local promo = uci:sub(5, 5)
-    local promoArg = (promo ~= "" and promo) or nil
-    local fromIdx = Engine and Engine.algToIndex64 and Engine.algToIndex64(uci:sub(1, 2))
-    local toIdx = Engine and Engine.algToIndex64 and Engine.algToIndex64(uci:sub(3, 4))
-
-    if tryCallMethod(App, "playMove", uci) or tryCallMethod(board, "playMove", uci) then
-        return true
+    if not board or not Engine or type(Engine.algToIndex64) ~= "function" then
+        return false
     end
-    if fromIdx and toIdx then
-        if tryCallMethod(board, "makeMove", fromIdx, toIdx, promoArg)
-            or tryCallMethod(board, "tryMove", fromIdx, toIdx, promoArg)
-            or tryCallMethod(App, "makeMove", fromIdx, toIdx, promoArg)
-        then
-            return true
+
+    local fromIdx = Engine.algToIndex64(uci:sub(1, 2))
+    local toIdx = Engine.algToIndex64(uci:sub(3, 4))
+    if not fromIdx or not toIdx then
+        return false
+    end
+
+    local promoChar = uci:sub(5, 5):lower()
+    local promoMap = {
+        q = Engine.QUEEN,
+        r = Engine.ROOK,
+        b = Engine.BISHOP,
+        n = Engine.KNIGHT,
+    }
+    local promoNum = (promoChar ~= "" and promoMap[promoChar]) or nil
+    local promoVal = promoNum or (promoChar ~= "" and promoChar or nil)
+
+    local encodedMove = nil
+    pcall(function()
+        local tmp = liveEng
+        if not tmp and type(Engine.new) == "function" then
+            tmp = Engine.new()
+            if type(tmp.loadFen) == "function" then
+                tmp:loadFen(beforeFen)
+            end
+        end
+        if tmp and type(tmp.moveFromUci) == "function" then
+            local mv = tmp:moveFromUci(uci)
+            if type(mv) == "number" then
+                encodedMove = mv
+            end
+        end
+    end)
+
+    local function didBoardChange()
+        task.wait(0.05)
+        local curFen = readCurrentFEN()
+        return curFen ~= nil and curFen ~= beforeFen
+    end
+
+    local onMoveParams = nil
+    if type(debug) == "table" and type(debug.info) == "function" and type(board.onMove) == "function" then
+        local ok, np = pcall(debug.info, board.onMove, "a")
+        if ok and type(np) == "number" then
+            onMoveParams = np
         end
     end
 
-    -- // FILL: tambahkan RemoteEvent jika metode playMove client berubah
+    if type(board.onMove) == "function" then
+        if onMoveParams == 1 and encodedMove then
+            pcall(board.onMove, encodedMove)
+        else
+            pcall(board.onMove, fromIdx, toIdx, promoVal)
+        end
+        if didBoardChange() then return true end
+    end
+
+    if App and type(App.onBoardMove) == "function" then
+        pcall(App.onBoardMove, App, fromIdx, toIdx, promoVal)
+        if didBoardChange() then return true end
+    end
+
+    if encodedMove and App and type(App.playMove) == "function" then
+        pcall(App.playMove, App, encodedMove)
+        if didBoardChange() then return true end
+    end
+
+    if App and type(App.playMove) == "function" then
+        pcall(App.playMove, App, fromIdx, toIdx, promoNum)
+        if didBoardChange() then return true end
+    end
+
+    if encodedMove and App and type(App.commitMove) == "function" then
+        pcall(App.commitMove, App, encodedMove)
+        if didBoardChange() then return true end
+    end
+
+    if App and type(App.makeMove) == "function" then
+        if encodedMove then
+            pcall(App.makeMove, App, encodedMove)
+        else
+            pcall(App.makeMove, App, fromIdx, toIdx, promoNum)
+        end
+        if didBoardChange() then return true end
+    end
+
     return false
 end
 
@@ -517,7 +757,7 @@ local Header = Instance.new("TextButton")
 Header.Size = UDim2.new(1, 0, 0, 32)
 Header.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
 Header.BorderSizePixel = 0
-Header.Text = ("  RoChess | Stockfish [%s]"):format(Util.ExecutorName())
+Header.Text = ("  RoChess v1.2 | Stockfish [%s]"):format(Util.ExecutorName())
 Header.Font = Enum.Font.GothamBold
 Header.TextSize = 12
 Header.TextColor3 = Color3.fromRGB(235, 240, 250)
@@ -535,8 +775,16 @@ Body.Parent = Main
 
 local List = Instance.new("UIListLayout", Body)
 List.Padding = UDim.new(0, 6)
+List.SortOrder = Enum.SortOrder.LayoutOrder
+
+local nextOrder = 0
+local function allocOrder()
+    nextOrder = nextOrder + 1
+    return nextOrder
+end
 
 local StatusBox = Instance.new("TextLabel")
+StatusBox.LayoutOrder = allocOrder()
 StatusBox.Size = UDim2.new(1, 0, 0, 64)
 StatusBox.BackgroundColor3 = Color3.fromRGB(14, 16, 21)
 StatusBox.BorderSizePixel = 0
@@ -568,6 +816,7 @@ end
 
 local function createFullBtn(label, color)
     local btn = Instance.new("TextButton")
+    btn.LayoutOrder = allocOrder()
     btn.Size = UDim2.new(1, 0, 0, 29)
     btn.Parent = Body
     return styleBtn(btn, label, color)
@@ -575,6 +824,7 @@ end
 
 local function createRowPair(leftLabel, leftColor, rightLabel, rightColor)
     local row = Instance.new("Frame")
+    row.LayoutOrder = allocOrder()
     row.Size = UDim2.new(1, 0, 0, 29)
     row.BackgroundTransparency = 1
     row.Parent = Body
@@ -626,7 +876,7 @@ local function analyzePosition(manualTrigger)
     end
     busy = true
 
-    local fen = readCurrentFEN()
+    local fen, liveEng = readCurrentFEN()
     if not fen then
         setStatus("-", "-", "FEN belum terbaca (tap Inspect & Copy)")
         busy = false
@@ -669,12 +919,16 @@ local function analyzePosition(manualTrigger)
     end
 
     if CONFIG.AutoMove then
-        local preset = DELAY_PRESETS[CONFIG.DelayPresetIdx]
-        local waitSec = preset.min + math.random() * (preset.max - preset.min)
-        task.wait(waitSec)
-        if running and CONFIG.AutoMove and readCurrentFEN() == fen then
-            local okMove = playSuggestedMove(result.uci)
-            setStatus(moveText, evalText, okMove and "Auto Move terkirim" or "playMove perlu Inspect")
+        if not isInteractive() then
+            setStatus(moveText, evalText, "Hint siap (board belum aktif)")
+        else
+            local preset = DELAY_PRESETS[CONFIG.DelayPresetIdx]
+            local waitSec = preset.min + math.random() * (preset.max - preset.min)
+            task.wait(waitSec)
+            if running and CONFIG.AutoMove and isInteractive() and readCurrentFEN() == fen then
+                local okMove = playSuggestedMove(result.uci, fen, liveEng)
+                setStatus(moveText, evalText, okMove and "Auto Move terkirim" or "playMove perlu Inspect")
+            end
         end
     end
 
@@ -685,6 +939,9 @@ track(BtnAuto.MouseButton1Click:Connect(function()
     CONFIG.AutoMove = not CONFIG.AutoMove
     BtnAuto.Text = "Auto: " .. (CONFIG.AutoMove and "ON" or "OFF")
     BtnAuto.BackgroundColor3 = CONFIG.AutoMove and ON_COLOR or OFF_COLOR
+    if CONFIG.AutoMove then
+        lastFen = nil
+    end
 end))
 
 track(BtnHint.MouseButton1Click:Connect(function()
@@ -752,27 +1009,50 @@ track(BtnInspect.MouseButton1Click:Connect(function()
         end
     end
 
-    dumpKeys("Engine", Engine)
-    dumpKeys("App", App)
-    dumpKeys("Board", board)
-    if board and type(board.state) == "table" then
-        dumpKeys("Board.state", board.state)
+    dumpKeys("App.session", App and App.session)
+    if board then
+        table.insert(lines, ("BoardState: turn=%s movable=%s interactive=%s flipped=%s"):format(
+            tostring(board.turn), tostring(board.movable), tostring(board.interactive), tostring(board.flipped)
+        ))
+        local posArr = getBoardPosArray(board)
+        if posArr then
+            local sample = {}
+            for i = 1, 8 do
+                table.insert(sample, tostring(posArr[i]))
+            end
+            table.insert(lines, "BoardPos[1..8]: " .. table.concat(sample, ", "))
+        end
     end
-    table.insert(lines, "FEN: " .. tostring(readCurrentFEN()))
+    if Engine then
+        table.insert(lines, ("EngineColors: WHITE=%s BLACK=%s EMPTY=%s"):format(
+            tostring(Engine.WHITE), tostring(Engine.BLACK), tostring(EMPTY_CODE)
+        ))
+    end
+    if type(debug) == "table" and type(debug.info) == "function" then
+        local fnTargets = {
+            ["Board.onMove"] = board and board.onMove,
+            ["App.onBoardMove"] = App and App.onBoardMove,
+            ["App.playMove"] = App and App.playMove,
+            ["App.commitMove"] = App and App.commitMove,
+            ["App.submitMove"] = App and App.submitMove,
+        }
+        for label, fn in pairs(fnTargets) do
+            if type(fn) == "function" then
+                local ok, np, va = pcall(debug.info, fn, "a")
+                if ok then
+                    table.insert(lines, ("%s params=%s vararg=%s"):format(label, tostring(np), tostring(va)))
+                end
+            end
+        end
+    end
+    local detFen, detEng = readCurrentFEN()
+    table.insert(lines, ("FEN: %s (liveEng=%s)"):format(tostring(detFen), tostring(detEng ~= nil)))
 
     local report = table.concat(lines, "\n")
     print(report)
     local copied = Util.SetClipboard(report)
     setStatus("-", "-", copied and "Inspect disalin ke clipboard!" or "Inspect dicetak ke F9")
 end))
-
-if App and App.onBoardMove and type(App.onBoardMove.Connect) == "function" then
-    track(App.onBoardMove:Connect(function()
-        if running and (CONFIG.AutoMove or CONFIG.ShowHint) then
-            task.defer(analyzePosition, false)
-        end
-    end))
-end
 
 env.RoChessHubCleanup = function()
     running = false
@@ -795,6 +1075,6 @@ task.spawn(function()
         if CONFIG.AutoMove or CONFIG.ShowHint then
             pcall(analyzePosition, false)
         end
-        task.wait(0.65)
+        task.wait(0.40)
     end
 end)
