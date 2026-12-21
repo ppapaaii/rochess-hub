@@ -1,0 +1,757 @@
+-- Anime Dice Hub (Delta Mobile & PC Compatible)
+-- Built from verified ReplicatedStorage.Framework & Network.ClientComm architecture
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env.AnimeDiceHubCleanup) == "function" then
+    pcall(env.AnimeDiceHubCleanup)
+end
+
+local Services = setmetatable({}, {
+    __index = function(cache, name)
+        local svc = game:GetService(name)
+        rawset(cache, name, svc)
+        return svc
+    end,
+})
+
+local LocalPlayer = Services.Players.LocalPlayer
+local RS = Services.ReplicatedStorage
+
+-- Wait briefly for Framework & Packages on teleport/rejoin
+do
+    local t0 = os.clock()
+    while os.clock() - t0 < 20 do
+        if RS:FindFirstChild("Packages") and RS:FindFirstChild("Framework") then
+            break
+        end
+        task.wait(0.4)
+    end
+end
+
+local G = {}
+local function safeReq(fn)
+    local ok, mod = pcall(fn)
+    return ok and mod or nil
+end
+
+G.Network = safeReq(function() return require(RS.Packages.Network) end)
+G.NF = safeReq(function() return require(RS.Packages.NumberFormatter) end)
+G.DC = safeReq(function() return require(RS.Framework.Features.Data.DataController) end)
+G.EntryRegistry = safeReq(function()
+    pcall(function() require(RS.Framework.Features.Inventory.EntryTypes) end)
+    return require(RS.Framework.Features.Inventory.EntryRegistry)
+end)
+G.PlotConfig = safeReq(function() return require(RS.Framework.Features.Plot.PlotConfig) end)
+G.UnitUtil = safeReq(function() return require(RS.Framework.Features.Inventory.Kinds.Unit.UnitUtil) end)
+G.UnitController = safeReq(function() return require(RS.Framework.Features.Inventory.Kinds.Unit.UnitController) end)
+G.Upgrades = safeReq(function() return require(RS.Framework.Features.Upgrades.Upgrades) end)
+G.TreeStructure = safeReq(function() return require(RS.Framework.Features.Upgrades.TreeStructure) end)
+G.Rebirths = safeReq(function() return require(RS.Framework.Features.Rebirth.Rebirths) end)
+G.DiceMod = safeReq(function() return require(RS.Framework.Features.Rolling.Dice) end)
+G.TowersMod = safeReq(function() return require(RS.Framework.Features.Towers.Towers) end)
+G.MonetConfig = safeReq(function() return require(RS.Framework.Features.Monetization.MonetizationConfig) end)
+G.QuestConfig = safeReq(function() return require(RS.Framework.Features.Quests.QuestConfig) end)
+G.UIRefs = safeReq(function() return require(RS.Framework.Features.UI.UIReferences) end)
+
+local Sig, Fn = {}, {}
+local function getSig(svc, name)
+    local k = svc .. "/" .. name
+    if Sig[k] then return Sig[k] end
+    if not G.Network then return nil end
+    local ok, s = pcall(function() return G.Network.ClientComm.new(RS.Network, false, svc):GetSignal(name) end)
+    if ok and s then Sig[k] = s return s end
+    return nil
+end
+
+local function getFn(svc, name)
+    local k = svc .. "/" .. name
+    if Fn[k] then return Fn[k] end
+    if not G.Network then return nil end
+    local ok, f = pcall(function() return G.Network.ClientComm.new(RS.Network, false, svc):GetFunction(name) end)
+    if ok and f then Fn[k] = f return f end
+    return nil
+end
+
+local function getBuyUpgradeSig()
+    if Sig._BuyUpgrade then return Sig._BuyUpgrade end
+    if not G.Network then return nil end
+    local ok, s = pcall(function() return G.Network.Client.GetSignal(RS.Network, "BuyUpgrade") end)
+    if ok and s then Sig._BuyUpgrade = s return s end
+    return nil
+end
+
+-- State
+local CONFIG = {
+    AutoCollect = false,
+    AutoRoll = false,
+    HideRolls = false,
+    AutoLevelUp = false,
+    MaxLevel = 40,
+    AutoPlaceBest = false,
+    AutoUpgrades = false,
+    AutoRebirth = false,
+    AutoDice = false,
+    AutoTower = false,
+    TowerName = "Dragon Tower",
+    AutoQuests = false,
+    AntiAFK = true,
+}
+
+local running = true
+local connections = {}
+local busy = { place = false, tower = false, dice = false }
+local badUpg = {}
+
+local function track(conn)
+    if conn then table.insert(connections, conn) end
+    return conn
+end
+
+-- Data helpers
+local function getMoney()
+    local ok, v = pcall(function() return G.DC.Money() end)
+    return ok and (tonumber(v) or 0) or 0
+end
+
+local function getRebirth()
+    local ok, v = pcall(function() return G.DC.Rebirth() end)
+    return ok and (tonumber(v) or 0) or 0
+end
+
+local function getSlots()
+    local ok, v = pcall(function() return G.DC.Slots() end)
+    return (ok and type(v) == "table") and v or {}
+end
+
+local function getInventory()
+    local ok, v = pcall(function() return G.DC.Inventory() end)
+    return (ok and type(v) == "table") and v or {}
+end
+
+local function invEntry(key)
+    local e
+    local ok = pcall(function() e = G.DC.Inventory[key]() end)
+    if ok and e then return e end
+    return getInventory()[key]
+end
+
+local function fmt(n)
+    local ok, v = pcall(function() return G.NF.FormatCompact(n) end)
+    return (ok and v) or tostring(n)
+end
+
+local function isUnitEntry(e)
+    if type(e) ~= "table" or not e.name or not G.EntryRegistry then return false end
+    local ok, cfg = pcall(function() return G.EntryRegistry.getEntryConfig(e.name) end)
+    return ok and cfg and cfg.kind == "Unit"
+end
+
+local function unitChance(e)
+    if type(e) ~= "table" or not e.name or not G.EntryRegistry then return 0 end
+    local ok, cfg = pcall(function() return G.EntryRegistry.getEntryConfig(e.name) end)
+    if not ok or not cfg or cfg.kind ~= "Unit" then return 0 end
+    local ok2, ch = pcall(function() return cfg.chance(e.attributes) end)
+    return (ok2 and tonumber(ch)) or 0
+end
+
+local function unlockedSlots()
+    local list, s = {}, getSlots()
+    local maxS = 14
+    pcall(function() maxS = G.PlotConfig.GetMaxSlots() end)
+    local rb = getRebirth()
+    for i = 1, maxS do
+        local req = 0
+        pcall(function() req = G.PlotConfig.GetSlotRebirthRequirement(i) end)
+        if rb >= req then table.insert(list, i) end
+    end
+    return list, s
+end
+
+-- Workers
+local function doCollect()
+    local sig = getSig("PlotService", "CollectBalance")
+    if not sig then return end
+    local list, s = unlockedSlots()
+    for _, slot in ipairs(list) do
+        if not running or not CONFIG.AutoCollect then break end
+        local d = s[tostring(slot)]
+        local amt = d and (tonumber(d.balance) or 0) or 0
+        if amt > 0 then
+            pcall(function() sig:Fire(slot) end)
+            task.wait(0.15)
+        end
+    end
+end
+
+local function doLevelUp()
+    local sig = getSig("PlotService", "LevelUpSlot")
+    if not sig or not G.UnitUtil then return end
+    local list, s = unlockedSlots()
+    local cands = {}
+    for _, slot in ipairs(list) do
+        local d = s[tostring(slot)]
+        local uid = d and d.unitId
+        if uid then
+            local e = invEntry(uid)
+            if e and e.attributes then
+                local lvl = tonumber(e.attributes.level) or 1
+                if lvl < CONFIG.MaxLevel then
+                    local price = 0
+                    pcall(function() price = G.UnitUtil.GetLevelPrice(e.name, e.attributes) end)
+                    table.insert(cands, { slot = slot, lvl = lvl, price = price })
+                end
+            end
+        end
+    end
+    table.sort(cands, function(a, b) return a.lvl < b.lvl end)
+    local m = getMoney()
+    for i = 1, math.min(2, #cands) do
+        local c = cands[i]
+        if m >= c.price then
+            pcall(function() sig:Fire(c.slot) end)
+            m -= c.price
+            task.wait(0.35)
+        end
+    end
+end
+
+local function doPlaceBest()
+    if busy.place or not G.UnitController then return end
+    busy.place = true
+    pcall(function()
+        local list, s = unlockedSlots()
+        local placed, placedKeys = {}, {}
+        for _, slot in ipairs(list) do
+            local d = s[tostring(slot)]
+            if d and d.unitId then
+                local e = invEntry(d.unitId)
+                if e then
+                    placed[slot] = { key = d.unitId, chance = unitChance(e) }
+                    placedKeys[d.unitId] = true
+                end
+            end
+        end
+
+        local eq = nil
+        pcall(function() eq = G.UnitController.EquippedUnit() end)
+        local best, bestChance = nil, 0
+        for key, e in pairs(getInventory()) do
+            if isUnitEntry(e) and not placedKeys[key] and key ~= eq then
+                if not (e.attributes and e.attributes.locked) then
+                    local ch = unitChance(e)
+                    if ch > bestChance then best, bestChance = key, ch end
+                end
+            end
+        end
+        if not best then return end
+
+        local sig = getSig("PlotService", "InteractSlot")
+        if not sig then return end
+
+        for _, slot in ipairs(list) do
+            if not s[tostring(slot)] or not s[tostring(slot)].unitId then
+                if pcall(function() G.UnitController.Equip(best) end) then
+                    task.wait(0.35)
+                    pcall(function() sig:Fire(slot) end)
+                end
+                return
+            end
+        end
+
+        local worstSlot, worstChance = nil, nil
+        for slot, info in pairs(placed) do
+            if not worstChance or info.chance < worstChance then
+                worstSlot, worstChance = slot, info.chance
+            end
+        end
+        if worstSlot and bestChance > worstChance then
+            pcall(function() sig:Fire(worstSlot) end)
+            task.wait(0.35)
+            if pcall(function() G.UnitController.Equip(best) end) then
+                task.wait(0.35)
+                pcall(function() sig:Fire(worstSlot) end)
+            end
+        end
+    end)
+    busy.place = false
+end
+
+local function doUpgrades()
+    local sig = getBuyUpgradeSig()
+    if not sig or not G.Upgrades or not G.TreeStructure then return end
+    local owned = {}
+    pcall(function() owned = G.DC.Upgrades() or {} end)
+    local seen, list = {}, {}
+
+    local function kidsOf(p)
+        local ok, r = pcall(function() return G.TreeStructure.GetChildren(p) end)
+        return (ok and type(r) == "table") and r or {}
+    end
+
+    local function consider(name)
+        if type(name) ~= "string" or owned[name] or seen[name] then return end
+        seen[name] = true
+        local d = G.Upgrades[name]
+        if type(d) == "table" and d.price then
+            table.insert(list, { name = name, price = d.price })
+        end
+    end
+
+    consider("Start")
+    for _, n in ipairs(kidsOf("Start")) do consider(n) end
+    for name in pairs(owned) do
+        for _, n in ipairs(kidsOf(name)) do consider(n) end
+    end
+
+    table.sort(list, function(a, b) return a.price < b.price end)
+    local m = getMoney()
+    for _, u in ipairs(list) do
+        if m >= u.price and (badUpg[u.name] or 0) <= os.clock() then
+            pcall(function() sig:Fire(u.name) end)
+            task.wait(0.7)
+            local got = false
+            pcall(function() got = G.DC.Upgrades[u.name]() == true end)
+            if got then
+                badUpg[u.name] = nil
+            else
+                badUpg[u.name] = os.clock() + 60
+            end
+            break
+        end
+    end
+end
+
+local function doRebirth()
+    if not G.Rebirths then return end
+    local nextRb = nil
+    pcall(function() nextRb = G.Rebirths.GetNext(getRebirth()) end)
+    if nextRb and getMoney() >= (nextRb.cost or math.huge) then
+        local sig = getSig("RebirthService", "Rebirth")
+        if sig then
+            pcall(function() sig:Fire() end)
+            task.wait(5)
+        end
+    end
+end
+
+local function doDice()
+    if busy.dice or not G.DiceMod then return end
+    busy.dice = true
+    pcall(function()
+        local all = G.DiceMod.GetAll()
+        local m = getMoney()
+        local owned = {}
+        pcall(function() owned = G.DC.OwnedDice() or {} end)
+
+        local ordered = {}
+        for name, d in pairs(all) do
+            if d.price then table.insert(ordered, { name = name, price = d.price, luck = d.luck or 0 }) end
+        end
+        table.sort(ordered, function(a, b) return a.luck > b.luck end)
+
+        for _, d in ipairs(ordered) do
+            if not owned[d.name] and m >= d.price then
+                local sig = getSig("DiceShopService", "BuyDice")
+                if sig then pcall(function() sig:Fire(d.name) end) end
+                task.wait(0.6)
+                break
+            end
+        end
+
+        pcall(function() owned = G.DC.OwnedDice() or {} end)
+        local cur = nil
+        pcall(function() cur = G.DC.Dice() end)
+        local best, bestLuck = cur, -1
+        for name in pairs(owned) do
+            local d = all[name]
+            if d and (d.luck or 0) > bestLuck then best, bestLuck = name, d.luck end
+        end
+        if best and best ~= cur then
+            local sig = getSig("DiceShopService", "EquipDice")
+            if sig then pcall(function() sig:Fire(best) end) end
+        end
+    end)
+    busy.dice = false
+end
+
+local function doTowerLoop()
+    if busy.tower then return end
+    busy.tower = true
+    local play = getFn("Towers", "PlayTower")
+    local step = getFn("Towers", "CompleteTowerFloor")
+    if not play or not step then
+        busy.tower = false
+        return
+    end
+
+    while running and CONFIG.AutoTower do
+        local eb = getSig("Towers", "EquipBestTowerTeam")
+        if eb then pcall(function() eb:Fire() end) task.wait(0.4) end
+
+        local okStart, started = pcall(play, CONFIG.TowerName)
+        if okStart and started then
+            local done, fails = false, 0
+            while running and CONFIG.AutoTower and not done do
+                local ok, seq = pcall(step)
+                if ok and type(seq) == "table" then
+                    if #seq > 0 then
+                        fails = 0
+                        for _, act in ipairs(seq) do
+                            if type(act) == "table" and act.action == "ended" then
+                                done = true
+                                break
+                            end
+                        end
+                    else
+                        task.wait(0.25)
+                    end
+                else
+                    fails += 1
+                    if fails >= 8 then done = true end
+                    task.wait(1)
+                end
+            end
+        else
+            task.wait(3)
+        end
+    end
+
+    pcall(function()
+        local c = getFn("Towers", "CancelTower")
+        if c then c() end
+    end)
+    busy.tower = false
+end
+
+local function doClaimQuests()
+    local sig = getSig("QuestService", "Claim")
+    if not sig or not G.QuestConfig then return end
+    local now = 0
+    pcall(function() now = workspace:GetServerTimeNow() end)
+    for _, period in ipairs({ "Daily", "Weekly" }) do
+        local ok, q = pcall(function() return G.DC.Quests[period]() end)
+        if ok and type(q) == "table" then
+            local exp = tonumber(q.expiresAt) or 0
+            if exp == 0 or exp > math.floor(now) then
+                local defs = {}
+                pcall(function() defs = G.QuestConfig.Periods[period].quests end)
+                local prog, claimed = q.progress or {}, q.claimed or {}
+                for _, def in ipairs(defs or {}) do
+                    if def.id and not claimed[def.id] and (tonumber(prog[def.id]) or 0) >= (tonumber(def.target) or math.huge) then
+                        pcall(function() sig:Fire(period, def.id, exp) end)
+                        task.wait(0.4)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function doRedeemCodes()
+    local sig = getSig("MonetizationService", "RedeemCode")
+    if not sig then return 0 end
+    local redeemed = {}
+    pcall(function()
+        local r = G.DC.RedeemedCodes()
+        if type(r) == "table" then
+            for k, v in pairs(r) do
+                if v == true then redeemed[k] = true else redeemed[v] = true end
+            end
+        end
+    end)
+    local count = 0
+    pcall(function()
+        for code in pairs(G.MonetConfig.Codes or {}) do
+            if type(code) == "string" and code ~= "" and not redeemed[code] then
+                pcall(function() sig:Fire(code) end)
+                count += 1
+                task.wait(0.4)
+            end
+        end
+    end)
+    return count
+end
+
+-- Roll UI Hide
+local rollHideConns = {}
+local function setHideRolls(on)
+    for _, c in ipairs(rollHideConns) do pcall(function() c:Disconnect() end) end
+    table.clear(rollHideConns)
+    if not on then return end
+    pcall(function()
+        local R = G.UIRefs.Root.Rolling
+        for _, inst in ipairs({ R.Frame, R.DarkBackground }) do
+            if inst.Visible then inst.Visible = false end
+            table.insert(rollHideConns, inst:GetPropertyChangedSignal("Visible"):Connect(function()
+                if CONFIG.HideRolls and inst.Visible then inst.Visible = false end
+            end))
+        end
+    end)
+end
+
+-- Anti-AFK
+track(LocalPlayer.Idled:Connect(function()
+    if CONFIG.AntiAFK then
+        pcall(function()
+            Services.VirtualUser:CaptureController()
+            Services.VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ============================================================================
+-- COMPACT DELTA TOUCH & MOUSE UI
+-- ============================================================================
+local function getUiRoot()
+    if type(gethui) == "function" then
+        local ok, root = pcall(gethui)
+        if ok and root then return root end
+    end
+    local okCore = pcall(function() return Services.CoreGui.Name end)
+    if okCore then return Services.CoreGui end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local uiRoot = getUiRoot()
+local oldGui = uiRoot:FindFirstChild("AnimeDiceDeltaHub")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "AnimeDiceDeltaHub"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = uiRoot
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+    track(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end))
+    track(handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+    track(Services.UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end))
+end
+
+local TogglePill = Instance.new("TextButton")
+TogglePill.Size = UDim2.fromOffset(42, 42)
+TogglePill.Position = UDim2.new(0, 14, 0.18, 0)
+TogglePill.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+TogglePill.Text = "AD"
+TogglePill.Font = Enum.Font.GothamBold
+TogglePill.TextSize = 13
+TogglePill.TextColor3 = Color3.fromRGB(255, 110, 180)
+TogglePill.Parent = ScreenGui
+Instance.new("UICorner", TogglePill).CornerRadius = UDim.new(1, 0)
+local pillStroke = Instance.new("UIStroke", TogglePill)
+pillStroke.Color = Color3.fromRGB(255, 110, 180)
+pillStroke.Thickness = 1.5
+makeDraggable(TogglePill, TogglePill)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(290, 318)
+Main.Position = UDim2.new(0, 66, 0.12, 0)
+Main.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 10)
+local mainStroke = Instance.new("UIStroke", Main)
+mainStroke.Color = Color3.fromRGB(55, 62, 78)
+mainStroke.Thickness = 1
+
+local Header = Instance.new("TextButton")
+Header.Size = UDim2.new(1, 0, 0, 32)
+Header.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+Header.BorderSizePixel = 0
+Header.Text = "  Anime Dice | Hub"
+Header.Font = Enum.Font.GothamBold
+Header.TextSize = 12
+Header.TextColor3 = Color3.fromRGB(235, 240, 250)
+Header.TextXAlignment = Enum.TextXAlignment.Left
+Header.AutoButtonColor = false
+Header.Parent = Main
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 10)
+makeDraggable(Header, Main)
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -40)
+Body.Position = UDim2.fromOffset(8, 36)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local List = Instance.new("UIListLayout", Body)
+List.Padding = UDim.new(0, 6)
+List.SortOrder = Enum.SortOrder.LayoutOrder
+
+local nextOrder = 0
+local function allocOrder()
+    nextOrder += 1
+    return nextOrder
+end
+
+local StatusBox = Instance.new("TextLabel")
+StatusBox.LayoutOrder = allocOrder()
+StatusBox.Size = UDim2.new(1, 0, 0, 48)
+StatusBox.BackgroundColor3 = Color3.fromRGB(14, 16, 21)
+StatusBox.BorderSizePixel = 0
+StatusBox.Font = Enum.Font.Code
+StatusBox.Text = "Money: -\nRebirth: - | Tower: " .. CONFIG.TowerName
+StatusBox.TextColor3 = Color3.fromRGB(255, 185, 220)
+StatusBox.TextSize = 11
+StatusBox.TextWrapped = true
+StatusBox.TextXAlignment = Enum.TextXAlignment.Left
+StatusBox.TextYAlignment = Enum.TextYAlignment.Top
+StatusBox.Parent = Body
+Instance.new("UICorner", StatusBox).CornerRadius = UDim.new(0, 6)
+local pad = Instance.new("UIPadding", StatusBox)
+pad.PaddingLeft, pad.PaddingTop, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 5), UDim.new(0, 8)
+
+local ON_COLOR = Color3.fromRGB(32, 92, 66)
+local OFF_COLOR = Color3.fromRGB(36, 40, 52)
+
+local function styleBtn(btn, label, color)
+    btn.BackgroundColor3 = color or OFF_COLOR
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamMedium
+    btn.Text = label
+    btn.TextColor3 = Color3.fromRGB(235, 240, 250)
+    btn.TextSize = 11
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    return btn
+end
+
+local function createRowPair(leftLabel, leftColor, rightLabel, rightColor)
+    local row = Instance.new("Frame")
+    row.LayoutOrder = allocOrder()
+    row.Size = UDim2.new(1, 0, 0, 29)
+    row.BackgroundTransparency = 1
+    row.Parent = Body
+
+    local left = Instance.new("TextButton")
+    left.Size = UDim2.new(0.49, 0, 1, 0)
+    left.Parent = row
+    styleBtn(left, leftLabel, leftColor)
+
+    local right = Instance.new("TextButton")
+    right.Size = UDim2.new(0.49, 0, 1, 0)
+    right.Position = UDim2.new(0.51, 0, 0, 0)
+    right.Parent = row
+    styleBtn(right, rightLabel, rightColor)
+
+    return left, right
+end
+
+local BtnCollect, BtnRoll = createRowPair("Collect: OFF", OFF_COLOR, "Auto Roll: OFF", OFF_COLOR)
+local BtnHideRoll, BtnLevel = createRowPair("Hide Roll: OFF", OFF_COLOR, "Level Up: OFF", OFF_COLOR)
+local BtnPlace, BtnUpgrades = createRowPair("Place Best: OFF", OFF_COLOR, "Upgrades: OFF", OFF_COLOR)
+local BtnRebirth, BtnDice = createRowPair("Rebirth: OFF", OFF_COLOR, "Auto Dice: OFF", OFF_COLOR)
+local BtnTower, BtnTowerPick = createRowPair("Tower: OFF", OFF_COLOR, "Tower: Dragon", Color3.fromRGB(48, 78, 130))
+local BtnQuests, BtnCodes = createRowPair("Quests: OFF", OFF_COLOR, "Redeem Codes", Color3.fromRGB(66, 52, 96))
+
+local TOWERS = { "Dragon Tower", "Cursed Tower", "Pirate Tower", "Hidden Leaf Tower", "Infinity Tower" }
+local towerIdx = 1
+
+track(TogglePill.MouseButton1Click:Connect(function()
+    Main.Visible = not Main.Visible
+end))
+
+local function bindToggle(btn, key, label, onChange)
+    track(btn.MouseButton1Click:Connect(function()
+        CONFIG[key] = not CONFIG[key]
+        btn.Text = label .. ": " .. (CONFIG[key] and "ON" or "OFF")
+        btn.BackgroundColor3 = CONFIG[key] and ON_COLOR or OFF_COLOR
+        if onChange then onChange(CONFIG[key]) end
+    end))
+end
+
+bindToggle(BtnCollect, "AutoCollect", "Collect")
+bindToggle(BtnRoll, "AutoRoll", "Auto Roll", function(v)
+    local sig = getSig("RollService", "SetAutoRoll")
+    if sig then pcall(function() sig:Fire(v) end) end
+end)
+bindToggle(BtnHideRoll, "HideRolls", "Hide Roll", setHideRolls)
+bindToggle(BtnLevel, "AutoLevelUp", "Level Up")
+bindToggle(BtnPlace, "AutoPlaceBest", "Place Best")
+bindToggle(BtnUpgrades, "AutoUpgrades", "Upgrades")
+bindToggle(BtnRebirth, "AutoRebirth", "Rebirth")
+bindToggle(BtnDice, "AutoDice", "Auto Dice")
+bindToggle(BtnQuests, "AutoQuests", "Quests")
+
+track(BtnTower.MouseButton1Click:Connect(function()
+    CONFIG.AutoTower = not CONFIG.AutoTower
+    BtnTower.Text = "Tower: " .. (CONFIG.AutoTower and "ON" or "OFF")
+    BtnTower.BackgroundColor3 = CONFIG.AutoTower and ON_COLOR or OFF_COLOR
+    if CONFIG.AutoTower then
+        task.spawn(doTowerLoop)
+    else
+        pcall(function()
+            local c = getFn("Towers", "CancelTower")
+            if c then c() end
+        end)
+    end
+end))
+
+track(BtnTowerPick.MouseButton1Click:Connect(function()
+    towerIdx = (towerIdx % #TOWERS) + 1
+    CONFIG.TowerName = TOWERS[towerIdx]
+    BtnTowerPick.Text = "Tower: " .. (CONFIG.TowerName:gsub(" Tower$", ""))
+end))
+
+track(BtnCodes.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        local n = doRedeemCodes()
+        BtnCodes.Text = "Redeemed (" .. tostring(n) .. ")"
+        task.wait(2)
+        BtnCodes.Text = "Redeem Codes"
+    end)
+end))
+
+-- Loops
+task.spawn(function() while running do task.wait(1.5) if CONFIG.AutoCollect then pcall(doCollect) end end end)
+task.spawn(function() while running do task.wait(2.0) if CONFIG.AutoLevelUp then pcall(doLevelUp) end end end)
+task.spawn(function() while running do task.wait(3.5) if CONFIG.AutoPlaceBest then pcall(doPlaceBest) end end end)
+task.spawn(function() while running do task.wait(2.0) if CONFIG.AutoUpgrades then pcall(doUpgrades) end end end)
+task.spawn(function() while running do task.wait(4.0) if CONFIG.AutoRebirth then pcall(doRebirth) end end end)
+task.spawn(function() while running do task.wait(4.0) if CONFIG.AutoDice then pcall(doDice) end end end)
+task.spawn(function() while running do task.wait(15) if CONFIG.AutoQuests then pcall(doClaimQuests) end end end)
+
+task.spawn(function()
+    while running and ScreenGui.Parent do
+        StatusBox.Text = ("Money: %s\nRebirth: %d | Tower: %s"):format(
+            fmt(getMoney()),
+            getRebirth(),
+            CONFIG.TowerName:gsub(" Tower$", "")
+        )
+        task.wait(1)
+    end
+end)
+
+env.AnimeDiceHubCleanup = function()
+    running = false
+    setHideRolls(false)
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(connections)
+    if ScreenGui and ScreenGui.Parent then
+        ScreenGui:Destroy()
+    end
+end

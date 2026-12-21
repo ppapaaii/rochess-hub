@@ -20,6 +20,10 @@ local ROCHESS_PLACES = {
     130878180532794, -- RoChess! main place
 }
 
+local ANIMEDICE_PLACES = {
+    113290951185459, -- Anime Dice
+}
+
 local ROCHESS_UNIVERSES = {
     10773907070, -- RoChess! universe (lobby & match sub-places)
 }
@@ -29,6 +33,14 @@ for _, placeId in ipairs(ROCHESS_PLACES) do
         name = "RoChess!",
         file = "rochess",
         url = BASE_URL .. "rochess" .. CACHE_VER,
+    }
+end
+
+for _, placeId in ipairs(ANIMEDICE_PLACES) do
+    games[placeId] = {
+        name = "Anime Dice",
+        file = "animedice",
+        url = BASE_URL .. "animedice?v=1",
     }
 end
 
